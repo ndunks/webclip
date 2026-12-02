@@ -94,3 +94,19 @@ cargo test
 cargo run -- path/to/screenshot.png
 cargo run -- --help
 ```
+
+### AppImage Release
+
+```bash
+./packaging/build-appimage.sh   # writes dist/WebClip-<version>-x86_64.AppImage
+```
+
+To publish: bump `version` in `Cargo.toml`, then push a matching tag:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The `Release` GitHub Actions workflow builds the AppImage on Ubuntu 24.04 and
+attaches it to a GitHub release. Users download it, run `chmod +x WebClip-*.AppImage`,
+and launch it (requires FUSE 2, or run with `--appimage-extract-and-run`).
