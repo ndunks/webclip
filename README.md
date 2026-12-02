@@ -69,6 +69,16 @@ cargo build --release
 ./target/release/webclip
 ```
 
+### Install for the Current User
+
+```bash
+./install.sh
+```
+
+The installer places the executable in `~/.local/bin`, the desktop entry in
+`${XDG_DATA_HOME:-~/.local/share}/applications`, and the app icon in the user's
+`hicolor` icon theme. It does not require root access.
+
 ### Useful Development Commands
 
 ```bash
