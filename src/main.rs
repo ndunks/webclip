@@ -115,9 +115,8 @@ fn build_ui(app: &adw::Application) -> AppSession {
     start_page.set_margin_start(24);
     start_page.set_margin_end(24);
 
-    let image_icon = gtk::Image::from_icon_name("image-x-generic-symbolic");
+    let image_icon = gtk::Image::from_icon_name(APP_ID);
     image_icon.set_pixel_size(40);
-    image_icon.add_css_class("dim-label");
 
     let title = gtk::Label::new(Some("Choose an image to edit"));
     title.add_css_class("title-1");
@@ -1049,6 +1048,11 @@ mod tests {
     #[test]
     fn tool_icons_are_embedded_and_available_as_symbolic_icons() {
         gtk::gio::resources_register_include!("webclip.gresource").unwrap();
+        assert!(gtk::gio::resources_lookup_data(
+            "/org/example/WebClip/icons/scalable/apps/org.example.WebClip.svg",
+            gtk::gio::ResourceLookupFlags::NONE,
+        )
+        .is_ok());
         for (_, icon, _) in TOOL_ICONS {
             let path = format!("/org/example/WebClip/icons/scalable/actions/{icon}.svg");
             assert!(
@@ -1058,6 +1062,11 @@ mod tests {
         }
 
         if gtk::init().is_ok() {
+            let embedded_theme = gtk::IconTheme::new();
+            embedded_theme.set_search_path(&[]);
+            embedded_theme.add_resource_path("/org/example/WebClip/icons");
+            assert!(embedded_theme.has_icon(APP_ID));
+
             let display = gtk::gdk::Display::default().unwrap();
             let theme = gtk::IconTheme::for_display(&display);
             theme.add_resource_path("/org/example/WebClip/icons");

@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
+  <gresource prefix="/org/example/WebClip/icons/scalable/apps">
+    <file alias="org.example.WebClip.svg">webclip.svg</file>
+  </gresource>
   <gresource prefix="/org/example/WebClip/icons/scalable/actions">
     <file alias="webclip-select-symbolic.svg">icons/webclip-select-symbolic.svg</file>
     <file alias="webclip-pen-symbolic.svg">icons/webclip-pen-symbolic.svg</file>

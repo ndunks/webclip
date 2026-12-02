@@ -25,6 +25,18 @@ install -m 755 "$target_dir/release/webclip" "$bin_dir/webclip"
 install -m 644 "$project_dir/assets/webclip.svg" \
     "$icon_dir/org.example.WebClip.svg"
 
+if command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+    icon_cache_command=gtk4-update-icon-cache
+elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    icon_cache_command=gtk-update-icon-cache
+else
+    icon_cache_command=
+fi
+
+if [[ -z "$icon_cache_command" ]] || ! "$icon_cache_command" -f -t "$data_dir/icons/hicolor"; then
+    printf 'Warning: Could not refresh the icon cache; the app icon may not appear until it is refreshed.\n' >&2
+fi
+
 desktop_exec="$bin_dir/webclip"
 desktop_exec="${desktop_exec//\\/\\\\}"
 desktop_exec="${desktop_exec//\"/\\\"}"
