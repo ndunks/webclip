@@ -248,6 +248,50 @@ fn build_ui(app: &adw::Application) -> AppSession {
         canvas_for_color.set_color(button.rgba());
     });
     tool_row.append(&color_button);
+
+    let undo_button = gtk::Button::builder()
+        .icon_name("edit-undo-symbolic")
+        .tooltip_text("Undo (Ctrl+Z)")
+        .sensitive(false)
+        .build();
+    let redo_button = gtk::Button::builder()
+        .icon_name("edit-redo-symbolic")
+        .tooltip_text("Redo (Ctrl+Shift+Z)")
+        .sensitive(false)
+        .build();
+    let canvas_for_undo = canvas.clone();
+    undo_button.connect_clicked(move |_| {
+        canvas_for_undo.undo();
+    });
+    let canvas_for_redo = canvas.clone();
+    redo_button.connect_clicked(move |_| {
+        canvas_for_redo.redo();
+    });
+    tool_row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    tool_row.append(&undo_button);
+    tool_row.append(&redo_button);
+
+    canvas.connect_state_changed({
+        let window = window.clone();
+        let undo_button = undo_button.clone();
+        let redo_button = redo_button.clone();
+        move |dirty, can_undo, can_redo| {
+            undo_button.set_sensitive(can_undo);
+            redo_button.set_sensitive(can_redo);
+
+            let title = window
+                .title()
+                .map(|title| title.to_string())
+                .unwrap_or_else(|| "WebClip".to_string());
+            let clean_title = title.strip_suffix(" *").unwrap_or(&title);
+            let title = if dirty {
+                format!("{clean_title} *")
+            } else {
+                clean_title.to_string()
+            };
+            window.set_title(Some(&title));
+        }
+    });
     editor_page.append(&tool_row);
     editor_page.append(&image_view);
     stack.add_named(&editor_page, Some("image"));
@@ -354,8 +398,20 @@ fn build_ui(app: &adw::Application) -> AppSession {
         let paste_image = paste_image.clone();
         let canvas = canvas.clone();
         move |_, key, _, modifiers| {
-            if key == gtk::gdk::Key::v && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            let control = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            if control && key == gtk::gdk::Key::v {
                 paste_image();
+                gtk::glib::Propagation::Stop
+            } else if control && (key == gtk::gdk::Key::z || key == gtk::gdk::Key::Z) {
+                if shift {
+                    canvas.redo();
+                } else {
+                    canvas.undo();
+                }
+                gtk::glib::Propagation::Stop
+            } else if control && (key == gtk::gdk::Key::y || key == gtk::gdk::Key::Y) {
+                canvas.redo();
                 gtk::glib::Propagation::Stop
             } else if (key == gtk::gdk::Key::BackSpace || key == gtk::gdk::Key::Delete)
                 && canvas.delete_selected()

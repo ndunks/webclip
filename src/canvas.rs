@@ -168,17 +168,64 @@ struct Annotation {
     color: Color,
 }
 
+#[derive(Clone)]
+struct DocumentSnapshot {
+    annotations: Vec<Annotation>,
+    selected: Option<usize>,
+    next_number: u32,
+    dirty: bool,
+}
+
+impl DocumentSnapshot {
+    fn capture(state: &CanvasState) -> Self {
+        Self {
+            annotations: state.annotations.clone(),
+            selected: state.selected,
+            next_number: state.next_number,
+            dirty: state.dirty,
+        }
+    }
+
+    fn restore(self, state: &mut CanvasState) {
+        state.annotations = self.annotations;
+        state.selected = self.selected;
+        state.next_number = self.next_number;
+        state.dirty = self.dirty;
+        state.active = None;
+        state.moving = None;
+        state.resizing = None;
+    }
+}
+
+type StateChanged = Rc<RefCell<Option<Box<dyn Fn(bool, bool, bool)>>>>;
+
+fn notify_state_observer(observer: &StateChanged, state: &Rc<RefCell<CanvasState>>) {
+    let state = state.borrow();
+    let state_values = (
+        state.dirty,
+        !state.undo_stack.is_empty(),
+        !state.redo_stack.is_empty(),
+    );
+    drop(state);
+    if let Some(callback) = observer.borrow().as_ref() {
+        callback(state_values.0, state_values.1, state_values.2);
+    }
+}
+
 struct ActiveAnnotation {
     tool: Tool,
     start: Point,
     end: Point,
     points: Vec<Point>,
     color: Color,
+    before: DocumentSnapshot,
 }
 
 struct MovingAnnotation {
     index: usize,
     original: Annotation,
+    before: DocumentSnapshot,
+    changed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -204,12 +251,17 @@ struct ResizingAnnotation {
     pointer_start: Point,
     anchor: Point,
     handle: ResizeHandle,
+    before: DocumentSnapshot,
+    changed: bool,
 }
 
 #[derive(Default)]
 struct CanvasState {
     image: Option<Pixbuf>,
     annotations: Vec<Annotation>,
+    undo_stack: Vec<DocumentSnapshot>,
+    redo_stack: Vec<DocumentSnapshot>,
+    dirty: bool,
     active: Option<ActiveAnnotation>,
     selected: Option<usize>,
     moving: Option<MovingAnnotation>,
@@ -224,6 +276,7 @@ struct CanvasState {
 pub struct AnnotationCanvas {
     area: gtk::DrawingArea,
     state: Rc<RefCell<CanvasState>>,
+    state_changed: StateChanged,
 }
 
 impl AnnotationCanvas {
@@ -241,6 +294,7 @@ impl AnnotationCanvas {
             next_number: 1,
             ..CanvasState::default()
         }));
+        let state_changed = Rc::new(RefCell::new(None));
 
         let draw_state = state.clone();
         area.set_draw_func(move |_, context, width, height| {
@@ -307,6 +361,7 @@ impl AnnotationCanvas {
                 state.resizing = None;
                 if let Some(index) = selected {
                     let original = state.annotations[index].clone();
+                    let before = DocumentSnapshot::capture(&state);
                     if let Some(handle) = resize_handle(&original, point, 10.0 / transform.scale) {
                         begin_area.set_cursor_from_name(Some(handle.cursor_name()));
                         state.resizing = Some(ResizingAnnotation {
@@ -318,10 +373,17 @@ impl AnnotationCanvas {
                                 handle,
                             ),
                             handle,
+                            before,
+                            changed: false,
                         });
                     } else {
                         begin_area.set_cursor_from_name(Some("grabbing"));
-                        state.moving = Some(MovingAnnotation { index, original });
+                        state.moving = Some(MovingAnnotation {
+                            index,
+                            original,
+                            before,
+                            changed: false,
+                        });
                     }
                 } else {
                     begin_area.set_cursor_from_name(Some("default"));
@@ -330,12 +392,14 @@ impl AnnotationCanvas {
                 return;
             }
             if let Some(start) = transform.widget_to_image(widget_point) {
+                let before = DocumentSnapshot::capture(&state);
                 state.active = Some(ActiveAnnotation {
                     tool,
                     start,
                     end: start,
                     points: vec![start],
                     color: state.color,
+                    before,
                 });
                 begin_area.queue_draw();
             }
@@ -355,6 +419,7 @@ impl AnnotationCanvas {
         });
 
         let end_state = state.clone();
+        let end_state_changed = state_changed.clone();
         let end_area = area.clone();
         drag.connect_drag_end(move |_, offset_x, offset_y| {
             update_drag(
@@ -365,7 +430,7 @@ impl AnnotationCanvas {
                 offset_y,
             );
             let mut state = end_state.borrow_mut();
-            finish_drag(&mut state);
+            let changed = finish_drag(&mut state);
             if let Some(point) = state.last_pointer {
                 set_cursor_for_position(&end_area, &state, point);
             } else {
@@ -373,25 +438,66 @@ impl AnnotationCanvas {
                     .set_cursor_from_name(Some(tool_cursor(state.tool.unwrap_or(Tool::Select))));
             }
             end_area.queue_draw();
+            drop(state);
+            if changed {
+                notify_state_observer(&end_state_changed, &end_state);
+            }
         });
 
-        Self { area, state }
+        Self {
+            area,
+            state,
+            state_changed,
+        }
     }
 
     pub fn widget(&self) -> &gtk::DrawingArea {
         &self.area
     }
 
+    pub fn undo(&self) -> bool {
+        let changed = undo_state(&mut self.state.borrow_mut());
+        if changed {
+            self.area.queue_draw();
+            self.notify_state_changed();
+        }
+        changed
+    }
+
+    pub fn redo(&self) -> bool {
+        let changed = redo_state(&mut self.state.borrow_mut());
+        if changed {
+            self.area.queue_draw();
+            self.notify_state_changed();
+        }
+        changed
+    }
+
+    pub fn connect_state_changed<F: Fn(bool, bool, bool) + 'static>(&self, callback: F) {
+        *self.state_changed.borrow_mut() = Some(Box::new(callback));
+        self.notify_state_changed();
+    }
+
+    fn notify_state_changed(&self) {
+        notify_state_observer(&self.state_changed, &self.state);
+    }
+
     pub fn set_image(&self, image: Pixbuf) {
-        let mut state = self.state.borrow_mut();
-        state.image = Some(image);
-        state.annotations.clear();
-        state.active = None;
-        state.selected = None;
-        state.moving = None;
-        state.resizing = None;
-        state.next_number = 1;
+        {
+            let mut state = self.state.borrow_mut();
+            state.image = Some(image);
+            state.annotations.clear();
+            state.undo_stack.clear();
+            state.redo_stack.clear();
+            state.dirty = false;
+            state.active = None;
+            state.selected = None;
+            state.moving = None;
+            state.resizing = None;
+            state.next_number = 1;
+        }
         self.area.queue_draw();
+        self.notify_state_changed();
     }
 
     pub fn set_tool(&self, tool: Tool) {
@@ -409,6 +515,7 @@ impl AnnotationCanvas {
             return;
         }
         let mut state = self.state.borrow_mut();
+        let before = DocumentSnapshot::capture(&state);
         let color = state.color;
         state.annotations.push(Annotation {
             kind: AnnotationKind::Text {
@@ -419,21 +526,33 @@ impl AnnotationCanvas {
             color,
         });
         state.selected = Some(state.annotations.len() - 1);
+        commit_snapshot(&mut state, before);
+        drop(state);
         self.area.queue_draw();
+        self.notify_state_changed();
     }
 
     pub fn replace_text(&self, index: usize, value: String) {
         let mut state = self.state.borrow_mut();
-        if let Some(Annotation {
-            kind: AnnotationKind::Text { value: text, .. },
-            ..
-        }) = state.annotations.get_mut(index)
-        {
-            if !value.trim().is_empty() {
+        let before = DocumentSnapshot::capture(&state);
+        let changed = match state.annotations.get_mut(index) {
+            Some(Annotation {
+                kind: AnnotationKind::Text { value: text, .. },
+                ..
+            }) if !value.trim().is_empty() && *text != value => {
                 *text = value;
+                true
             }
+            _ => false,
+        };
+        if changed {
+            commit_snapshot(&mut state, before);
         }
+        drop(state);
         self.area.queue_draw();
+        if changed {
+            self.notify_state_changed();
+        }
     }
 
     pub fn add_image_overlay(&self, image: Pixbuf) -> bool {
@@ -449,6 +568,7 @@ impl AnnotationCanvas {
         let Some(image) = image.scale_simple(width, height, InterpType::Bilinear) else {
             return false;
         };
+        let before = DocumentSnapshot::capture(&state);
         let bounds = Bounds {
             x: (background.width() - width) as f64 / 2.0,
             y: (background.height() - height) as f64 / 2.0,
@@ -461,7 +581,10 @@ impl AnnotationCanvas {
             color,
         });
         state.selected = Some(state.annotations.len() - 1);
+        commit_snapshot(&mut state, before);
+        drop(state);
         self.area.queue_draw();
+        self.notify_state_changed();
         true
     }
 
@@ -476,14 +599,31 @@ impl AnnotationCanvas {
             color.blue() as f64,
             color.alpha() as f64,
         );
-        recolor_selected(&mut self.state.borrow_mut(), color);
+        let mut state = self.state.borrow_mut();
+        let before = DocumentSnapshot::capture(&state);
+        let changed = recolor_selected(&mut state, color);
+        if changed {
+            commit_snapshot(&mut state, before);
+        }
+        drop(state);
         self.area.queue_draw();
+        if changed {
+            self.notify_state_changed();
+        }
     }
 
     pub fn delete_selected(&self) -> bool {
         let mut state = self.state.borrow_mut();
+        let before = DocumentSnapshot::capture(&state);
         let deleted = remove_selected(&mut state);
+        if deleted {
+            commit_snapshot(&mut state, before);
+        }
+        drop(state);
         self.area.queue_draw();
+        if deleted {
+            self.notify_state_changed();
+        }
         deleted
     }
 
@@ -492,10 +632,11 @@ impl AnnotationCanvas {
         click.set_button(1);
         self.area.add_controller(click.clone());
 
-        let state = self.state.clone();
+        let state_ref = self.state.clone();
+        let state_changed = self.state_changed.clone();
         let area = self.area.clone();
         click.connect_pressed(move |_, press_count, x, y| {
-            let mut state = state.borrow_mut();
+            let mut state = state_ref.borrow_mut();
             let Some((image_width, image_height)) = state
                 .image
                 .as_ref()
@@ -538,7 +679,9 @@ impl AnnotationCanvas {
                 }
             } else if state.tool == Some(Tool::Number) {
                 append_number(&mut state, position);
+                drop(state);
                 area.queue_draw();
+                notify_state_observer(&state_changed, &state_ref);
             } else if state.tool == Some(Tool::Text) {
                 callback(TextRequest::Add(position));
             }
@@ -561,7 +704,8 @@ fn update_drag(state: &mut CanvasState, width: i32, height: i32, offset_x: f64, 
         x: offset_x / transform.scale,
         y: offset_y / transform.scale,
     };
-    if let Some((index, original, anchor, pointer_start)) = state.resizing.as_ref().map(|resize| {
+    if let Some((index, original, anchor, pointer_start)) = state.resizing.as_mut().map(|resize| {
+        resize.changed |= delta.x.abs() > f64::EPSILON || delta.y.abs() > f64::EPSILON;
         (
             resize.index,
             resize.original.clone(),
@@ -576,7 +720,8 @@ fn update_drag(state: &mut CanvasState, width: i32, height: i32, offset_x: f64, 
         state.annotations[index] = resized_annotation(&original, anchor, current);
         return;
     }
-    if let Some(moving) = state.moving.as_ref() {
+    if let Some(moving) = state.moving.as_mut() {
+        moving.changed |= delta.x.abs() > f64::EPSILON || delta.y.abs() > f64::EPSILON;
         let delta = Point {
             x: delta.x,
             y: delta.y,
@@ -603,47 +748,56 @@ fn update_drag(state: &mut CanvasState, width: i32, height: i32, offset_x: f64, 
     }
 }
 
-fn finish_drag(state: &mut CanvasState) {
-    if state.resizing.take().is_some() {
-        return;
+fn finish_drag(state: &mut CanvasState) -> bool {
+    if let Some(resizing) = state.resizing.take() {
+        if resizing.changed {
+            commit_snapshot(state, resizing.before);
+        }
+        return resizing.changed;
     }
-    if state.moving.take().is_some() {
-        return;
+    if let Some(moving) = state.moving.take() {
+        if moving.changed {
+            commit_snapshot(state, moving.before);
+        }
+        return moving.changed;
     }
     let Some(active) = state.active.take() else {
-        return;
+        return false;
     };
     let Some(image) = state.image.as_ref() else {
-        return;
+        return false;
     };
     let bounds = Bounds::from_points(active.start, active.end);
     if active.tool != Tool::Pen && (bounds.width < 1.0 || bounds.height < 1.0) {
-        return;
+        return false;
     }
 
-    let kind = match active.tool {
-        Tool::Pen => AnnotationKind::Pen(active.points),
-        Tool::Arrow => AnnotationKind::Arrow {
-            start: active.start,
-            end: active.end,
-        },
-        Tool::Line => AnnotationKind::Line {
-            start: active.start,
-            end: active.end,
-        },
+    let ActiveAnnotation {
+        tool,
+        start,
+        end,
+        points,
+        color,
+        before,
+    } = active;
+    let kind = match tool {
+        Tool::Pen => AnnotationKind::Pen(points),
+        Tool::Arrow => AnnotationKind::Arrow { start, end },
+        Tool::Line => AnnotationKind::Line { start, end },
         Tool::Rectangle => AnnotationKind::Rectangle(bounds),
         Tool::Ellipse => AnnotationKind::Ellipse(bounds),
         Tool::Pixelate => {
             let Some(mosaic) = create_mosaic(image, bounds) else {
-                return;
+                return false;
             };
             AnnotationKind::Pixelate { bounds, mosaic }
         }
-        Tool::Text | Tool::Select | Tool::Number => return,
+        Tool::Text | Tool::Select | Tool::Number => return false,
     };
-    let color = state.color;
     state.annotations.push(Annotation { kind, color });
     state.selected = Some(state.annotations.len() - 1);
+    commit_snapshot(state, before);
+    true
 }
 
 fn hit_test(annotations: &[Annotation], point: Point, tolerance: f64) -> Option<usize> {
@@ -668,6 +822,35 @@ fn remove_selected(state: &mut CanvasState) -> bool {
     state.selected = None;
     state.moving = None;
     state.resizing = None;
+    true
+}
+
+const MAX_UNDO_STEPS: usize = 100;
+
+fn commit_snapshot(state: &mut CanvasState, before: DocumentSnapshot) {
+    state.undo_stack.push(before);
+    if state.undo_stack.len() > MAX_UNDO_STEPS {
+        state.undo_stack.remove(0);
+    }
+    state.redo_stack.clear();
+    state.dirty = true;
+}
+
+fn undo_state(state: &mut CanvasState) -> bool {
+    let Some(previous) = state.undo_stack.pop() else {
+        return false;
+    };
+    state.redo_stack.push(DocumentSnapshot::capture(state));
+    previous.restore(state);
+    true
+}
+
+fn redo_state(state: &mut CanvasState) -> bool {
+    let Some(next) = state.redo_stack.pop() else {
+        return false;
+    };
+    state.undo_stack.push(DocumentSnapshot::capture(state));
+    next.restore(state);
     true
 }
 
@@ -751,6 +934,7 @@ fn set_cursor_for_position(area: &gtk::DrawingArea, state: &CanvasState, point: 
 }
 
 fn append_number(state: &mut CanvasState, position: Point) {
+    let before = DocumentSnapshot::capture(state);
     let value = state.next_number.to_string();
     state.next_number += 1;
     let color = state.color;
@@ -763,15 +947,21 @@ fn append_number(state: &mut CanvasState, position: Point) {
         color,
     });
     state.selected = Some(state.annotations.len() - 1);
+    commit_snapshot(state, before);
 }
 
-fn recolor_selected(state: &mut CanvasState, color: Color) {
+fn recolor_selected(state: &mut CanvasState, color: Color) -> bool {
     state.color = color;
     if let Some(index) = state.selected {
         if let Some(annotation) = state.annotations.get_mut(index) {
+            if annotation.color == color {
+                return false;
+            }
             annotation.color = color;
+            return true;
         }
     }
+    false
 }
 
 fn annotation_contains(annotation: &Annotation, point: Point, tolerance: f64) -> bool {
@@ -1605,5 +1795,46 @@ mod tests {
         assert_eq!(state.annotations[0].color, new_color);
         assert_eq!(state.annotations[1].color, Color::DEFAULT);
         assert_eq!(state.color, new_color);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_annotations_and_dirty_state() {
+        let mut state = CanvasState {
+            next_number: 1,
+            ..CanvasState::default()
+        };
+
+        append_number(&mut state, Point { x: 10.0, y: 20.0 });
+        assert!(state.dirty);
+        assert_eq!(state.annotations.len(), 1);
+
+        assert!(undo_state(&mut state));
+        assert!(!state.dirty);
+        assert!(state.annotations.is_empty());
+
+        assert!(redo_state(&mut state));
+        assert!(state.dirty);
+        assert_eq!(state.annotations.len(), 1);
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_clears_the_redo_branch() {
+        let mut state = CanvasState {
+            next_number: 1,
+            ..CanvasState::default()
+        };
+
+        append_number(&mut state, Point { x: 10.0, y: 20.0 });
+        assert!(undo_state(&mut state));
+        assert!(!state.redo_stack.is_empty());
+
+        append_number(&mut state, Point { x: 30.0, y: 40.0 });
+
+        assert!(state.redo_stack.is_empty());
+        assert_eq!(state.annotations.len(), 1);
+        let AnnotationKind::Text { value, .. } = &state.annotations[0].kind else {
+            panic!("number tool should create text annotations");
+        };
+        assert_eq!(value, "1");
     }
 }
