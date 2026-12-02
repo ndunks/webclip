@@ -1,9 +1,11 @@
 mod canvas;
+mod export;
 mod recent;
 
 use adw::prelude::*;
 use canvas::{AnnotationCanvas, TextRequest, Tool};
-use std::cell::RefCell;
+use export::ImageFormat;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -15,6 +17,7 @@ struct AppSession {
     stack: gtk::Stack,
     status: gtk::Label,
     canvas: AnnotationCanvas,
+    source_path: Rc<RefCell<Option<PathBuf>>>,
 }
 
 fn main() {
@@ -65,6 +68,7 @@ fn build_ui(app: &adw::Application) -> AppSession {
         .default_width(960)
         .default_height(680)
         .build();
+    let close_guard = Rc::new(Cell::new(false));
 
     let header = adw::HeaderBar::new();
     let open_button = gtk::Button::builder()
@@ -119,6 +123,7 @@ fn build_ui(app: &adw::Application) -> AppSession {
     status.set_wrap(true);
 
     let canvas = AnnotationCanvas::new();
+    let source_path = Rc::new(RefCell::new(None));
 
     start_page.append(&image_icon);
     start_page.append(&title);
@@ -177,8 +182,16 @@ fn build_ui(app: &adw::Application) -> AppSession {
             let canvas = canvas.clone();
             let stack = stack.clone();
             let status = status.clone();
+            let source_path = source_path.clone();
             recent_button.connect_clicked(move |_| {
-                open_image_widgets(&window, &canvas, &stack, &status, image_path.clone());
+                open_image_widgets(
+                    &window,
+                    &canvas,
+                    &stack,
+                    &status,
+                    &source_path,
+                    image_path.clone(),
+                );
             });
             load_thumbnail(&thumbnail, path.clone());
             recent_grid.insert(&recent_button, -1);
@@ -249,6 +262,24 @@ fn build_ui(app: &adw::Application) -> AppSession {
     });
     tool_row.append(&color_button);
 
+    let save_button = gtk::Button::builder()
+        .icon_name("document-save-symbolic")
+        .tooltip_text("Save (Ctrl+S)")
+        .sensitive(false)
+        .build();
+    let copy_button = gtk::Button::builder()
+        .label("Copy PNG")
+        .icon_name("edit-copy-symbolic")
+        .sensitive(false)
+        .build();
+    let canvas_for_copy = canvas.clone();
+    let status_for_copy = status.clone();
+    copy_button.connect_clicked(move |_| {
+        copy_to_clipboard(&canvas_for_copy, &status_for_copy);
+    });
+    header.pack_end(&copy_button);
+    header.pack_end(&save_button);
+
     let undo_button = gtk::Button::builder()
         .icon_name("edit-undo-symbolic")
         .tooltip_text("Undo (Ctrl+Z)")
@@ -275,9 +306,13 @@ fn build_ui(app: &adw::Application) -> AppSession {
         let window = window.clone();
         let undo_button = undo_button.clone();
         let redo_button = redo_button.clone();
-        move |dirty, can_undo, can_redo| {
+        let save_button = save_button.clone();
+        let copy_button = copy_button.clone();
+        move |dirty, can_undo, can_redo, has_image| {
             undo_button.set_sensitive(can_undo);
             redo_button.set_sensitive(can_redo);
+            save_button.set_sensitive(has_image);
+            copy_button.set_sensitive(has_image);
 
             let title = window
                 .title()
@@ -323,9 +358,12 @@ fn build_ui(app: &adw::Application) -> AppSession {
         let stack = stack.clone();
         let status = status.clone();
         let clipboard_texture = clipboard_texture.clone();
+        let source_path = source_path.clone();
 
         move || match clipboard_texture.borrow().clone() {
-            Some(texture) => open_clipboard_texture(&window, &canvas, &stack, &status, texture),
+            Some(texture) => {
+                open_clipboard_texture(&window, &canvas, &stack, &status, &source_path, texture)
+            }
             None => status.set_text("No image is available on the clipboard."),
         }
     };
@@ -335,6 +373,7 @@ fn build_ui(app: &adw::Application) -> AppSession {
         let canvas = canvas.clone();
         let stack = stack.clone();
         let status = status.clone();
+        let source_path = source_path.clone();
 
         move || {
             let dialog = gtk::FileChooserNative::new(
@@ -345,20 +384,29 @@ fn build_ui(app: &adw::Application) -> AppSession {
                 Some("Cancel"),
             );
             let filter = gtk::FileFilter::new();
-            filter.set_name(Some("Images (PNG, JPEG, WebP)"));
+            filter.set_name(Some("Images (PNG, JPEG, GIF, WebP)"));
             filter.add_mime_type("image/png");
             filter.add_mime_type("image/jpeg");
+            filter.add_mime_type("image/gif");
             filter.add_mime_type("image/webp");
             dialog.add_filter(&filter);
 
             let canvas = canvas.clone();
             let stack = stack.clone();
             let status = status.clone();
+            let source_path = source_path.clone();
             let window = window.clone();
             dialog.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     match dialog.file().and_then(|file| file.path()) {
-                        Some(path) => open_image_widgets(&window, &canvas, &stack, &status, path),
+                        Some(path) => open_image_widgets(
+                            &window,
+                            &canvas,
+                            &stack,
+                            &status,
+                            &source_path,
+                            path,
+                        ),
                         None => status.set_text("The selected file could not be accessed."),
                     }
                 }
@@ -368,6 +416,13 @@ fn build_ui(app: &adw::Application) -> AppSession {
         }
     };
 
+    save_button.connect_clicked({
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let source_path = source_path.clone();
+        let status = status.clone();
+        move |_| save_document(&window, &canvas, &source_path, &status, false, false)
+    });
     choose_button.connect_clicked({
         let open_image_dialog = open_image_dialog.clone();
         move |_| {
@@ -397,6 +452,9 @@ fn build_ui(app: &adw::Application) -> AppSession {
     key_controller.connect_key_pressed({
         let paste_image = paste_image.clone();
         let canvas = canvas.clone();
+        let window = window.clone();
+        let source_path = source_path.clone();
+        let status = status.clone();
         move |_, key, _, modifiers| {
             let control = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
@@ -413,6 +471,9 @@ fn build_ui(app: &adw::Application) -> AppSession {
             } else if control && (key == gtk::gdk::Key::y || key == gtk::gdk::Key::Y) {
                 canvas.redo();
                 gtk::glib::Propagation::Stop
+            } else if control && key == gtk::gdk::Key::s {
+                save_document(&window, &canvas, &source_path, &status, shift, false);
+                gtk::glib::Propagation::Stop
             } else if (key == gtk::gdk::Key::BackSpace || key == gtk::gdk::Key::Delete)
                 && canvas.delete_selected()
             {
@@ -424,12 +485,30 @@ fn build_ui(app: &adw::Application) -> AppSession {
     });
     window.add_controller(key_controller);
 
+    window.connect_close_request({
+        let canvas = canvas.clone();
+        let source_path = source_path.clone();
+        let status = status.clone();
+        let close_guard = close_guard.clone();
+        move |window| {
+            if close_guard.replace(false) {
+                return gtk::glib::Propagation::Proceed;
+            }
+            if !canvas.is_dirty() {
+                return gtk::glib::Propagation::Proceed;
+            }
+            show_unsaved_dialog(window, &canvas, &source_path, &status, &close_guard);
+            gtk::glib::Propagation::Stop
+        }
+    });
+
     window.present();
     AppSession {
         window,
         stack,
         status,
         canvas,
+        source_path,
     }
 }
 
@@ -439,6 +518,7 @@ fn open_image(session: &AppSession, path: PathBuf) {
         &session.canvas,
         &session.stack,
         &session.status,
+        &session.source_path,
         path,
     );
 }
@@ -448,6 +528,7 @@ fn open_image_widgets(
     canvas: &AnnotationCanvas,
     stack: &gtk::Stack,
     status: &gtk::Label,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
     path: PathBuf,
 ) {
     status.set_text("Opening image…");
@@ -455,6 +536,7 @@ fn open_image_widgets(
     let canvas = canvas.clone();
     let stack = stack.clone();
     let status = status.clone();
+    let source_path = source_path.clone();
     gtk::glib::MainContext::default().spawn_local(async move {
         let file = gtk::gio::File::for_path(&path);
         let result = async {
@@ -466,6 +548,7 @@ fn open_image_widgets(
         match result {
             Ok(pixbuf) => {
                 canvas.set_image(pixbuf);
+                *source_path.borrow_mut() = Some(path.clone());
                 stack.set_visible_child_name("image");
                 let title = path
                     .file_name()
@@ -484,6 +567,7 @@ fn open_clipboard_texture(
     canvas: &AnnotationCanvas,
     stack: &gtk::Stack,
     status: &gtk::Label,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
     texture: gtk::gdk::Texture,
 ) {
     status.set_text("Opening clipboard image…");
@@ -493,6 +577,7 @@ fn open_clipboard_texture(
     let canvas = canvas.clone();
     let stack = stack.clone();
     let status = status.clone();
+    let source_path = source_path.clone();
     gtk::glib::MainContext::default().spawn_local(async move {
         match gdk_pixbuf::Pixbuf::from_stream_future(&stream).await {
             Ok(pixbuf) => {
@@ -503,6 +588,7 @@ fn open_clipboard_texture(
                     }
                 } else {
                     canvas.set_image(pixbuf);
+                    *source_path.borrow_mut() = None;
                     stack.set_visible_child_name("image");
                     window.set_title(Some("Clipboard Content"));
                 }
@@ -511,6 +597,223 @@ fn open_clipboard_texture(
             Err(error) => status.set_text(&format!("Could not open clipboard image: {error}")),
         }
     });
+}
+
+fn save_document(
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
+    status: &gtk::Label,
+    force_save_as: bool,
+    close_after_save: bool,
+) {
+    if !canvas.has_image() {
+        status.set_text("Open an image before saving.");
+        return;
+    }
+
+    let path = source_path.borrow().clone();
+    if !force_save_as && path.as_deref().is_some_and(has_supported_extension) {
+        let path = path.unwrap();
+        match save_to_path(canvas, &path) {
+            Ok(()) => finish_save(window, canvas, source_path, status, path, close_after_save),
+            Err(error) => status.set_text(&format!("Could not save image: {error}")),
+        }
+    } else {
+        show_save_dialog(window, canvas, source_path, status, close_after_save);
+    }
+}
+
+fn show_save_dialog(
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
+    status: &gtk::Label,
+    close_after_save: bool,
+) {
+    let dialog = gtk::FileChooserNative::new(
+        Some("Save Annotated Image"),
+        Some(window),
+        gtk::FileChooserAction::Save,
+        Some("Save"),
+        Some("Cancel"),
+    );
+    dialog.set_current_name("Untitled.png");
+
+    let png_filter = gtk::FileFilter::new();
+    png_filter.set_name(Some("PNG image"));
+    png_filter.add_mime_type("image/png");
+    dialog.add_filter(&png_filter);
+    let webp_filter = gtk::FileFilter::new();
+    webp_filter.set_name(Some("WebP image"));
+    webp_filter.add_mime_type("image/webp");
+    dialog.add_filter(&webp_filter);
+    let jpeg_filter = gtk::FileFilter::new();
+    jpeg_filter.set_name(Some("JPEG image"));
+    jpeg_filter.add_mime_type("image/jpeg");
+    dialog.add_filter(&jpeg_filter);
+    let gif_filter = gtk::FileFilter::new();
+    gif_filter.set_name(Some("GIF image"));
+    gif_filter.add_mime_type("image/gif");
+    dialog.add_filter(&gif_filter);
+
+    let window = window.clone();
+    let canvas = canvas.clone();
+    let source_path = source_path.clone();
+    let status = status.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            match dialog.file().and_then(|file| file.path()) {
+                Some(path) => {
+                    let path = normalized_save_path(path);
+                    match save_to_path(&canvas, &path) {
+                        Ok(()) => finish_save(
+                            &window,
+                            &canvas,
+                            &source_path,
+                            &status,
+                            path,
+                            close_after_save,
+                        ),
+                        Err(error) => status.set_text(&format!("Could not save image: {error}")),
+                    }
+                }
+                None => status.set_text("The selected destination could not be accessed."),
+            }
+        }
+        dialog.destroy();
+    });
+    dialog.show();
+}
+
+fn normalized_save_path(mut path: PathBuf) -> PathBuf {
+    if !has_supported_extension(&path) {
+        path.set_extension("png");
+    }
+    path
+}
+
+fn has_supported_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        })
+}
+
+fn save_to_path(canvas: &AnnotationCanvas, path: &std::path::Path) -> anyhow::Result<()> {
+    let image = canvas.render_export()?;
+    export::save_image(&image, path)
+}
+
+fn finish_save(
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
+    status: &gtk::Label,
+    path: PathBuf,
+    close_after_save: bool,
+) {
+    *source_path.borrow_mut() = Some(path.clone());
+    canvas.mark_saved();
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "WebClip".to_string());
+    window.set_title(Some(&title));
+    status.set_text(&format!("Saved {}", path.display()));
+    if close_after_save {
+        window.close();
+    }
+}
+
+fn copy_to_clipboard(canvas: &AnnotationCanvas, status: &gtk::Label) {
+    let rendered = match canvas.render_export_pixels() {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            status.set_text(&format!("Could not prepare clipboard image: {error}"));
+            return;
+        }
+    };
+    let Some(display) = gtk::gdk::Display::default() else {
+        status.set_text("The system clipboard is unavailable.");
+        return;
+    };
+    let clipboard = display.clipboard();
+    let status = status.clone();
+    status.set_text("Preparing clipboard image…");
+    gtk::glib::MainContext::default().spawn_local(async move {
+        let result = gtk::gio::spawn_blocking(move || {
+            export::encode_rgba(
+                rendered.width,
+                rendered.height,
+                &rendered.rgba,
+                ImageFormat::Png,
+            )
+        })
+        .await;
+
+        let encoded = match result {
+            Ok(Ok(encoded)) => encoded,
+            Ok(Err(error)) => {
+                status.set_text(&format!("Could not encode clipboard image: {error}"));
+                return;
+            }
+            Err(error) => {
+                status.set_text(&format!("Clipboard encoder failed: {error:?}"));
+                return;
+            }
+        };
+        let bytes = gtk::glib::Bytes::from_owned(encoded);
+        let provider = gtk::gdk::ContentProvider::for_bytes("image/png", &bytes);
+        if let Err(error) = clipboard.set_content(Some(&provider)) {
+            status.set_text(&format!("Could not copy image: {error}"));
+            return;
+        }
+
+        status.set_text("Copied PNG image to clipboard");
+    });
+}
+
+fn show_unsaved_dialog(
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
+    status: &gtk::Label,
+    close_guard: &Rc<Cell<bool>>,
+) {
+    let dialog = adw::AlertDialog::new(
+        Some("Unsaved Changes"),
+        Some("Save your changes before closing WebClip?"),
+    );
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("discard", "Discard");
+    dialog.add_response("save", "Save");
+    dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("save"));
+    dialog.set_close_response("cancel");
+
+    let window = window.clone();
+    let canvas = canvas.clone();
+    let source_path = source_path.clone();
+    let status = status.clone();
+    let close_guard = close_guard.clone();
+    let parent = window.clone();
+    dialog.choose(
+        Some(&parent),
+        None::<&gtk::gio::Cancellable>,
+        move |response| match response.as_str() {
+            "save" => save_document(&window, &canvas, &source_path, &status, false, true),
+            "discard" => {
+                close_guard.set(true);
+                window.close();
+            }
+            _ => {}
+        },
+    );
 }
 
 fn show_text_dialog(

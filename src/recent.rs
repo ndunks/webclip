@@ -133,7 +133,7 @@ fn is_supported_image(path: &Path) -> bool {
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp"
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
             )
         })
 }
@@ -203,6 +203,7 @@ mod tests {
     #[test]
     fn extension_matching_is_case_insensitive() {
         assert!(is_supported_image(Path::new("capture.JpEg")));
-        assert!(!is_supported_image(Path::new("capture.gif")));
+        assert!(is_supported_image(Path::new("capture.GIF")));
+        assert!(!is_supported_image(Path::new("capture.bmp")));
     }
 }

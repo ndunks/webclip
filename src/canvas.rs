@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use gdk_pixbuf::{InterpType, Pixbuf};
 use gtk::gdk::prelude::GdkCairoContextExt;
 use gtk::prelude::*;
@@ -173,7 +174,7 @@ struct DocumentSnapshot {
     annotations: Vec<Annotation>,
     selected: Option<usize>,
     next_number: u32,
-    dirty: bool,
+    revision: u64,
 }
 
 impl DocumentSnapshot {
@@ -182,7 +183,7 @@ impl DocumentSnapshot {
             annotations: state.annotations.clone(),
             selected: state.selected,
             next_number: state.next_number,
-            dirty: state.dirty,
+            revision: state.revision,
         }
     }
 
@@ -190,14 +191,15 @@ impl DocumentSnapshot {
         state.annotations = self.annotations;
         state.selected = self.selected;
         state.next_number = self.next_number;
-        state.dirty = self.dirty;
+        state.revision = self.revision;
+        state.dirty = state.revision != state.saved_revision;
         state.active = None;
         state.moving = None;
         state.resizing = None;
     }
 }
 
-type StateChanged = Rc<RefCell<Option<Box<dyn Fn(bool, bool, bool)>>>>;
+type StateChanged = Rc<RefCell<Option<Box<dyn Fn(bool, bool, bool, bool)>>>>;
 
 fn notify_state_observer(observer: &StateChanged, state: &Rc<RefCell<CanvasState>>) {
     let state = state.borrow();
@@ -205,10 +207,16 @@ fn notify_state_observer(observer: &StateChanged, state: &Rc<RefCell<CanvasState
         state.dirty,
         !state.undo_stack.is_empty(),
         !state.redo_stack.is_empty(),
+        state.image.is_some(),
     );
     drop(state);
     if let Some(callback) = observer.borrow().as_ref() {
-        callback(state_values.0, state_values.1, state_values.2);
+        callback(
+            state_values.0,
+            state_values.1,
+            state_values.2,
+            state_values.3,
+        );
     }
 }
 
@@ -262,6 +270,9 @@ struct CanvasState {
     undo_stack: Vec<DocumentSnapshot>,
     redo_stack: Vec<DocumentSnapshot>,
     dirty: bool,
+    revision: u64,
+    saved_revision: u64,
+    next_revision: u64,
     active: Option<ActiveAnnotation>,
     selected: Option<usize>,
     moving: Option<MovingAnnotation>,
@@ -292,6 +303,7 @@ impl AnnotationCanvas {
             tool: Some(Tool::Select),
             color: Color::DEFAULT,
             next_number: 1,
+            next_revision: 1,
             ..CanvasState::default()
         }));
         let state_changed = Rc::new(RefCell::new(None));
@@ -455,6 +467,10 @@ impl AnnotationCanvas {
         &self.area
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.state.borrow().dirty
+    }
+
     pub fn undo(&self) -> bool {
         let changed = undo_state(&mut self.state.borrow_mut());
         if changed {
@@ -473,7 +489,16 @@ impl AnnotationCanvas {
         changed
     }
 
-    pub fn connect_state_changed<F: Fn(bool, bool, bool) + 'static>(&self, callback: F) {
+    pub fn mark_saved(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.saved_revision = state.revision;
+            state.dirty = false;
+        }
+        self.notify_state_changed();
+    }
+
+    pub fn connect_state_changed<F: Fn(bool, bool, bool, bool) + 'static>(&self, callback: F) {
         *self.state_changed.borrow_mut() = Some(Box::new(callback));
         self.notify_state_changed();
     }
@@ -490,6 +515,9 @@ impl AnnotationCanvas {
             state.undo_stack.clear();
             state.redo_stack.clear();
             state.dirty = false;
+            state.revision = 0;
+            state.saved_revision = 0;
+            state.next_revision = 1;
             state.active = None;
             state.selected = None;
             state.moving = None;
@@ -590,6 +618,26 @@ impl AnnotationCanvas {
 
     pub fn has_image(&self) -> bool {
         self.state.borrow().image.is_some()
+    }
+
+    pub fn render_export(&self) -> Result<Pixbuf> {
+        let rendered = self.render_export_pixels()?;
+        let bytes = gtk::glib::Bytes::from_owned(rendered.rgba);
+        Ok(Pixbuf::from_bytes(
+            &bytes,
+            gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            rendered.width as i32,
+            rendered.height as i32,
+            (rendered.width * 4) as i32,
+        ))
+    }
+
+    pub fn render_export_pixels(&self) -> Result<RenderedImage> {
+        let state = self.state.borrow();
+        let image = state.image.as_ref().context("No image is open")?;
+        render_image(image, &state.annotations)
     }
 
     pub fn set_color(&self, color: gtk::gdk::RGBA) {
@@ -833,6 +881,8 @@ fn commit_snapshot(state: &mut CanvasState, before: DocumentSnapshot) {
         state.undo_stack.remove(0);
     }
     state.redo_stack.clear();
+    state.revision = state.next_revision.max(state.revision + 1);
+    state.next_revision = state.revision + 1;
     state.dirty = true;
 }
 
@@ -1186,6 +1236,73 @@ fn create_mosaic(image: &Pixbuf, bounds: Bounds) -> Option<Pixbuf> {
     let cells_w = (width / 12).max(1);
     let cells_h = (height / 12).max(1);
     crop.scale_simple(cells_w, cells_h, InterpType::Bilinear)
+}
+
+pub struct RenderedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+fn render_image(image: &Pixbuf, annotations: &[Annotation]) -> Result<RenderedImage> {
+    let surface = gtk::cairo::ImageSurface::create(
+        gtk::cairo::Format::ARgb32,
+        image.width(),
+        image.height(),
+    )?;
+    let context = gtk::cairo::Context::new(&surface)?;
+    context.set_source_pixbuf(image, 0.0, 0.0);
+    context.paint()?;
+    for annotation in annotations {
+        draw_annotation(&context, annotation, 1.0);
+    }
+    drop(context);
+
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let stride = surface.stride() as usize;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    surface.with_data(|data| {
+        for y in 0..height {
+            for x in 0..width {
+                let offset = y * stride + x * 4;
+                #[cfg(target_endian = "little")]
+                let (red, green, blue, alpha) = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+                #[cfg(target_endian = "big")]
+                let (red, green, blue, alpha) = (
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                    data[offset],
+                );
+                rgba.extend_from_slice(&[
+                    unpremultiply(red, alpha),
+                    unpremultiply(green, alpha),
+                    unpremultiply(blue, alpha),
+                    alpha,
+                ]);
+            }
+        }
+    })?;
+
+    Ok(RenderedImage {
+        width: width as u32,
+        height: height as u32,
+        rgba,
+    })
+}
+
+fn unpremultiply(color: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        0
+    } else {
+        ((color as u16 * 255 + alpha as u16 / 2) / alpha as u16).min(255) as u8
+    }
 }
 
 fn draw_canvas(state: &CanvasState, context: &gtk::cairo::Context, width: i32, height: i32) {
@@ -1836,5 +1953,31 @@ mod tests {
             panic!("number tool should create text annotations");
         };
         assert_eq!(value, "1");
+    }
+
+    #[test]
+    fn undoing_away_from_a_saved_revision_marks_dirty_and_redo_cleans_it() {
+        let mut state = CanvasState {
+            next_number: 1,
+            ..CanvasState::default()
+        };
+        append_number(&mut state, Point { x: 10.0, y: 20.0 });
+        state.saved_revision = state.revision;
+        state.dirty = false;
+
+        assert!(undo_state(&mut state));
+        assert!(state.dirty);
+        assert!(redo_state(&mut state));
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn export_rendering_keeps_original_image_dimensions() {
+        let image = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 24, 12).unwrap();
+        image.fill(0xff0000ff);
+        let rendered = render_image(&image, &[]).unwrap();
+
+        assert_eq!((rendered.width, rendered.height), (24, 12));
+        assert_eq!(&rendered.rgba[..4], &[255, 0, 0, 255]);
     }
 }

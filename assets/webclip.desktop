@@ -6,5 +6,5 @@ Icon=org.example.WebClip
 Terminal=false
 Type=Application
 Categories=Graphics;
-MimeType=image/png;image/jpeg;image/webp;
+MimeType=image/png;image/jpeg;image/gif;image/webp;
 StartupNotify=true
