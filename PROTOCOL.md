@@ -6,7 +6,7 @@ This document defines implementation phases and acceptance criteria for the WebC
 
 - Application name: WebClip
 - Binary name: `webclip`
-- Desktop ID: `org.example.WebClip` until a final maintainers-controlled reverse-DNS ID is chosen
+- Desktop ID: `io.github.ndunks.WebClip`
 - Language: Rust
 - UI toolkit: GTK 4 + libadwaita
 - Render toolkit: Cairo

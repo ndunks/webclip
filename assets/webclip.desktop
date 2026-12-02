@@ -2,7 +2,7 @@
 Name=WebClip
 Comment=Annotate screenshots and images
 Exec=webclip %F
-Icon=org.example.WebClip
+Icon=io.github.ndunks.WebClip
 Terminal=false
 Type=Application
 Categories=Graphics;

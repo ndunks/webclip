@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-const APP_ID: &str = "org.example.WebClip";
+const APP_ID: &str = "io.github.ndunks.WebClip";
 const TOOL_ICONS: [(Tool, &str, &str); 11] = [
     (Tool::Select, "webclip-select-symbolic", "Select and move"),
     (Tool::Pen, "webclip-pen-symbolic", "Pen"),
@@ -78,7 +78,7 @@ fn get_or_create_session(
 
 fn build_ui(app: &adw::Application) -> AppSession {
     if let Some(display) = gtk::gdk::Display::default() {
-        gtk::IconTheme::for_display(&display).add_resource_path("/org/example/WebClip/icons");
+        gtk::IconTheme::for_display(&display).add_resource_path("/io/github/ndunks/WebClip/icons");
     }
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -1049,12 +1049,12 @@ mod tests {
     fn tool_icons_are_embedded_and_available_as_symbolic_icons() {
         gtk::gio::resources_register_include!("webclip.gresource").unwrap();
         assert!(gtk::gio::resources_lookup_data(
-            "/org/example/WebClip/icons/scalable/apps/org.example.WebClip.svg",
+            "/io/github/ndunks/WebClip/icons/scalable/apps/io.github.ndunks.WebClip.svg",
             gtk::gio::ResourceLookupFlags::NONE,
         )
         .is_ok());
         for (_, icon, _) in TOOL_ICONS {
-            let path = format!("/org/example/WebClip/icons/scalable/actions/{icon}.svg");
+            let path = format!("/io/github/ndunks/WebClip/icons/scalable/actions/{icon}.svg");
             assert!(
                 gtk::gio::resources_lookup_data(&path, gtk::gio::ResourceLookupFlags::NONE).is_ok(),
                 "Missing resource {path}"
@@ -1064,12 +1064,12 @@ mod tests {
         if gtk::init().is_ok() {
             let embedded_theme = gtk::IconTheme::new();
             embedded_theme.set_search_path(&[]);
-            embedded_theme.add_resource_path("/org/example/WebClip/icons");
+            embedded_theme.add_resource_path("/io/github/ndunks/WebClip/icons");
             assert!(embedded_theme.has_icon(APP_ID));
 
             let display = gtk::gdk::Display::default().unwrap();
             let theme = gtk::IconTheme::for_display(&display);
-            theme.add_resource_path("/org/example/WebClip/icons");
+            theme.add_resource_path("/io/github/ndunks/WebClip/icons");
             for (_, icon, _) in TOOL_ICONS {
                 assert!(theme.has_icon(icon), "Icon theme cannot find {icon}");
                 let paintable = theme.lookup_icon(

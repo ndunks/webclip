@@ -23,7 +23,7 @@ cargo build --manifest-path "$project_dir/Cargo.toml" --release
 install -d "$bin_dir" "$applications_dir" "$icon_dir"
 install -m 755 "$target_dir/release/webclip" "$bin_dir/webclip"
 install -m 644 "$project_dir/assets/webclip.svg" \
-    "$icon_dir/org.example.WebClip.svg"
+    "$icon_dir/io.github.ndunks.WebClip.svg"
 
 if command -v gtk4-update-icon-cache >/dev/null 2>&1; then
     icon_cache_command=gtk4-update-icon-cache
@@ -40,7 +40,7 @@ fi
 desktop_exec="$bin_dir/webclip"
 desktop_exec="${desktop_exec//\\/\\\\}"
 desktop_exec="${desktop_exec//\"/\\\"}"
-desktop_tmp="$applications_dir/org.example.WebClip.desktop.tmp"
+desktop_tmp="$applications_dir/io.github.ndunks.WebClip.desktop.tmp"
 while IFS= read -r line; do
     if [[ "$line" == Exec=* ]]; then
         printf 'Exec="%s" %%F\n' "$desktop_exec"
@@ -49,7 +49,7 @@ while IFS= read -r line; do
     fi
 done < "$project_dir/assets/webclip.desktop" > "$desktop_tmp"
 chmod 644 "$desktop_tmp"
-mv -f "$desktop_tmp" "$applications_dir/org.example.WebClip.desktop"
+mv -f "$desktop_tmp" "$applications_dir/io.github.ndunks.WebClip.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$applications_dir" >/dev/null 2>&1 || true
@@ -57,4 +57,4 @@ fi
 
 printf 'Installed WebClip for this user.\n'
 printf '  Application: %s\n' "$bin_dir/webclip"
-printf '  App menu:    %s\n' "$applications_dir/org.example.WebClip.desktop"
+printf '  App menu:    %s\n' "$applications_dir/io.github.ndunks.WebClip.desktop"
