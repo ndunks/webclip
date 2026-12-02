@@ -79,6 +79,9 @@ The installer places the executable in `~/.local/bin`, the desktop entry in
 `${XDG_DATA_HOME:-~/.local/share}/applications`, and the app icon in the user's
 `hicolor` icon theme. It does not require root access.
 
+The bundled toolbar icons are from [Google Material Icons](https://github.com/google/material-design-icons),
+licensed under the Apache License 2.0; see [the icon license](assets/icons/LICENSE).
+
 ### Useful Development Commands
 
 ```bash

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/example/WebClip/icons/scalable/actions">
+    <file alias="webclip-select-symbolic.svg">icons/webclip-select-symbolic.svg</file>
+    <file alias="webclip-pen-symbolic.svg">icons/webclip-pen-symbolic.svg</file>
+    <file alias="webclip-arrow-symbolic.svg">icons/webclip-arrow-symbolic.svg</file>
+    <file alias="webclip-line-symbolic.svg">icons/webclip-line-symbolic.svg</file>
+    <file alias="webclip-rectangle-symbolic.svg">icons/webclip-rectangle-symbolic.svg</file>
+    <file alias="webclip-ellipse-symbolic.svg">icons/webclip-ellipse-symbolic.svg</file>
+    <file alias="webclip-text-symbolic.svg">icons/webclip-text-symbolic.svg</file>
+    <file alias="webclip-number-symbolic.svg">icons/webclip-number-symbolic.svg</file>
+    <file alias="webclip-pixelate-symbolic.svg">icons/webclip-pixelate-symbolic.svg</file>
+    <file alias="webclip-blur-symbolic.svg">icons/webclip-blur-symbolic.svg</file>
+    <file alias="webclip-highlight-symbolic.svg">icons/webclip-highlight-symbolic.svg</file>
+  </gresource>
+</gresources>

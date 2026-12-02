@@ -10,6 +10,19 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 const APP_ID: &str = "org.example.WebClip";
+const TOOL_ICONS: [(Tool, &str, &str); 11] = [
+    (Tool::Select, "webclip-select-symbolic", "Select and move"),
+    (Tool::Pen, "webclip-pen-symbolic", "Pen"),
+    (Tool::Arrow, "webclip-arrow-symbolic", "Arrow"),
+    (Tool::Line, "webclip-line-symbolic", "Line"),
+    (Tool::Rectangle, "webclip-rectangle-symbolic", "Rectangle"),
+    (Tool::Ellipse, "webclip-ellipse-symbolic", "Ellipse"),
+    (Tool::Text, "webclip-text-symbolic", "Text"),
+    (Tool::Number, "webclip-number-symbolic", "Number"),
+    (Tool::Pixelate, "webclip-pixelate-symbolic", "Pixelate"),
+    (Tool::Blur, "webclip-blur-symbolic", "Blur"),
+    (Tool::Highlight, "webclip-highlight-symbolic", "Highlight"),
+];
 
 #[derive(Clone)]
 struct AppSession {
@@ -21,6 +34,8 @@ struct AppSession {
 }
 
 fn main() {
+    gtk::gio::resources_register_include!("webclip.gresource")
+        .expect("Failed to register application resources");
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
@@ -62,6 +77,9 @@ fn get_or_create_session(
 }
 
 fn build_ui(app: &adw::Application) -> AppSession {
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::IconTheme::for_display(&display).add_resource_path("/org/example/WebClip/icons");
+    }
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("WebClip")
@@ -185,25 +203,8 @@ fn build_ui(app: &adw::Application) -> AppSession {
     tool_row.set_margin_top(6);
     tool_row.set_margin_bottom(6);
 
-    let tools = [
-        (Tool::Select, "edit-select-all-symbolic", "Select and move"),
-        (Tool::Pen, "draw-freehand-symbolic", "Pen"),
-        (Tool::Arrow, "draw-arrow-symbolic", "Arrow"),
-        (Tool::Line, "draw-line-symbolic", "Line"),
-        (Tool::Rectangle, "draw-rectangle-symbolic", "Rectangle"),
-        (Tool::Ellipse, "draw-ellipse-symbolic", "Ellipse"),
-        (Tool::Text, "insert-text-symbolic", "Text"),
-        (Tool::Number, "format-list-numbered-symbolic", "Number"),
-        (Tool::Pixelate, "view-grid-symbolic", "Pixelate"),
-        (Tool::Blur, "weather-fog-symbolic", "Blur"),
-        (
-            Tool::Highlight,
-            "format-text-highlight-symbolic",
-            "Highlight",
-        ),
-    ];
     let mut group: Option<gtk::ToggleButton> = None;
-    for (tool, icon, label) in tools {
+    for (tool, icon, label) in TOOL_ICONS {
         let button = gtk::ToggleButton::builder()
             .icon_name(icon)
             .tooltip_text(label)
@@ -1039,4 +1040,75 @@ fn refresh_clipboard(
 fn set_error(session: &AppSession, message: &str) {
     session.window.set_title(Some("WebClip"));
     session.status.set_text(message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_icons_are_embedded_and_available_as_symbolic_icons() {
+        gtk::gio::resources_register_include!("webclip.gresource").unwrap();
+        for (_, icon, _) in TOOL_ICONS {
+            let path = format!("/org/example/WebClip/icons/scalable/actions/{icon}.svg");
+            assert!(
+                gtk::gio::resources_lookup_data(&path, gtk::gio::ResourceLookupFlags::NONE).is_ok(),
+                "Missing resource {path}"
+            );
+        }
+
+        if gtk::init().is_ok() {
+            let display = gtk::gdk::Display::default().unwrap();
+            let theme = gtk::IconTheme::for_display(&display);
+            theme.add_resource_path("/org/example/WebClip/icons");
+            for (_, icon, _) in TOOL_ICONS {
+                assert!(theme.has_icon(icon), "Icon theme cannot find {icon}");
+                let paintable = theme.lookup_icon(
+                    icon,
+                    &[],
+                    16,
+                    1,
+                    gtk::TextDirection::None,
+                    gtk::IconLookupFlags::empty(),
+                );
+                assert!(paintable.is_symbolic(), "Icon {icon} is not symbolic");
+                for color in [
+                    gtk::gdk::RGBA::new(1.0, 0.0, 0.0, 1.0),
+                    gtk::gdk::RGBA::WHITE,
+                ] {
+                    let snapshot = gtk::Snapshot::new();
+                    paintable.snapshot_symbolic(&snapshot, 32.0, 32.0, &[color]);
+                    let node = snapshot.to_node().expect("Icon should render");
+                    let mut surface =
+                        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 32, 32)
+                            .unwrap();
+                    let context = gtk::cairo::Context::new(&surface).unwrap();
+                    node.draw(&context);
+                    drop(context);
+                    let pixels = surface.data().unwrap();
+                    let rendered = pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|pixel| u32::from_ne_bytes(*pixel))
+                        .filter(|pixel| pixel >> 24 != 0)
+                        .collect::<Vec<_>>();
+                    assert!(!rendered.is_empty(), "Icon {icon} rendered blank");
+                    if color == gtk::gdk::RGBA::WHITE {
+                        assert!(
+                            rendered.iter().any(|pixel| pixel & 0x00ffffff != 0),
+                            "Icon {icon} did not render in white"
+                        );
+                    } else {
+                        assert!(
+                            rendered
+                                .iter()
+                                .any(|pixel| pixel & 0x00ff0000 != 0 && pixel & 0x0000ffff == 0),
+                            "Icon {icon} did not use the foreground color"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
