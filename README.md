@@ -1,22 +1,19 @@
 # WebClip
 
-WebClip is a lightweight, native GNOME screenshot annotation application. It is intended to open one image at a time, add annotations, and then save or copy the result. Optimized to copy image from your clipboard to web based application.
+WebClip is a simple, native GNOME app for annotating one image at a time. Open a screenshot or paste an image, add your annotations, then save it or copy it to the clipboard.
 
-## Product Scope
+WebClip does not capture screenshots. Use GNOME's built-in screenshot tool to take one, then open or paste it into WebClip.
 
-WebClip will:
+![WebClip image selection screen](assets/screenshots/1-startup-window.png)
 
-- Start with an image picker.
-- Show recent screenshots from GNOME screenshot directories.
-- Accept an image from the clipboard.
-- Accept image files passed through `HANDLES_OPEN` or command-line arguments.
-- Annotate an image with pen, line, arrow, rectangle, ellipse, text, highlight, and pixelation tools.
-- Save an edited file in place when opened from a file, or prompt for a new destination.
-- Prompt before exiting when edits are unsaved.
-- Copy the rendered result to the system clipboard.
-- Copy the result and close immediately.
-- Follow GNOME system light/dark style and accent settings.
-- Build as one native user-mode executable.
+![WebClip canvas editor](assets/screenshots/2-canvas-editor.png)
+
+## Features
+
+- Open a file, choose a recent screenshot, or paste an image from the clipboard.
+- Add drawings, shapes, text, highlights, pixelation, or blur.
+- Save the result or copy it as a PNG.
+- Follow the system light or dark style.
 
 ## Technology
 
