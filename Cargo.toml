@@ -7,3 +7,4 @@ description = "A native GNOME screenshot annotation app"
 [dependencies]
 gtk = { package = "gtk4", version = "0.10" }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+gdk-pixbuf = "0.21"
