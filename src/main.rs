@@ -230,6 +230,12 @@ fn build_ui(app: &adw::Application) -> AppSession {
         (Tool::Text, "insert-text-symbolic", "Text"),
         (Tool::Number, "format-list-numbered-symbolic", "Number"),
         (Tool::Pixelate, "view-grid-symbolic", "Pixelate"),
+        (Tool::Blur, "weather-fog-symbolic", "Blur"),
+        (
+            Tool::Highlight,
+            "format-text-highlight-symbolic",
+            "Highlight",
+        ),
     ];
     let mut group: Option<gtk::ToggleButton> = None;
     for (tool, icon, label) in tools {
@@ -261,6 +267,49 @@ fn build_ui(app: &adw::Application) -> AppSession {
         canvas_for_color.set_color(button.rgba());
     });
     tool_row.append(&color_button);
+
+    let effects_button = gtk::MenuButton::builder()
+        .icon_name("preferences-system-symbolic")
+        .tooltip_text("Effect settings")
+        .build();
+    let effects_popover = gtk::Popover::new();
+    let effects_panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    effects_panel.set_margin_top(12);
+    effects_panel.set_margin_bottom(12);
+    effects_panel.set_margin_start(12);
+    effects_panel.set_margin_end(12);
+
+    let blur_label = gtk::Label::new(Some("Blur radius"));
+    blur_label.set_halign(gtk::Align::Start);
+    let blur_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 40.0, 1.0);
+    blur_scale.set_size_request(200, -1);
+    blur_scale.set_draw_value(true);
+    blur_scale.set_digits(0);
+    blur_scale.set_value(10.0);
+    let canvas_for_blur = canvas.clone();
+    blur_scale.connect_value_changed(move |scale| {
+        canvas_for_blur.set_blur_sigma(scale.value() as f32);
+    });
+
+    let opacity_label = gtk::Label::new(Some("Highlight opacity"));
+    opacity_label.set_halign(gtk::Align::Start);
+    let opacity_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.05, 0.9, 0.05);
+    opacity_scale.set_size_request(200, -1);
+    opacity_scale.set_draw_value(true);
+    opacity_scale.set_digits(2);
+    opacity_scale.set_value(0.35);
+    let canvas_for_opacity = canvas.clone();
+    opacity_scale.connect_value_changed(move |scale| {
+        canvas_for_opacity.set_highlight_opacity(scale.value());
+    });
+
+    effects_panel.append(&blur_label);
+    effects_panel.append(&blur_scale);
+    effects_panel.append(&opacity_label);
+    effects_panel.append(&opacity_scale);
+    effects_popover.set_child(Some(&effects_panel));
+    effects_button.set_popover(Some(&effects_popover));
+    tool_row.append(&effects_button);
 
     let save_button = gtk::Button::builder()
         .icon_name("document-save-symbolic")

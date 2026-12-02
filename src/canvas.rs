@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use gdk_pixbuf::{InterpType, Pixbuf};
 use gtk::gdk::prelude::GdkCairoContextExt;
 use gtk::prelude::*;
+use image::{ImageBuffer, Rgba};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -16,6 +17,8 @@ pub enum Tool {
     Text,
     Number,
     Pixelate,
+    Blur,
+    Highlight,
 }
 
 pub enum TextRequest {
@@ -161,6 +164,11 @@ enum AnnotationKind {
         bounds: Bounds,
         mosaic: Pixbuf,
     },
+    Blur {
+        bounds: Bounds,
+        blurred: Pixbuf,
+    },
+    Highlight(Bounds),
 }
 
 #[derive(Clone)]
@@ -281,6 +289,8 @@ struct CanvasState {
     tool: Option<Tool>,
     color: Color,
     next_number: u32,
+    blur_sigma: f32,
+    highlight_opacity: f64,
 }
 
 #[derive(Clone)]
@@ -303,6 +313,8 @@ impl AnnotationCanvas {
             tool: Some(Tool::Select),
             color: Color::DEFAULT,
             next_number: 1,
+            blur_sigma: 10.0,
+            highlight_opacity: 0.35,
             next_revision: 1,
             ..CanvasState::default()
         }));
@@ -405,12 +417,17 @@ impl AnnotationCanvas {
             }
             if let Some(start) = transform.widget_to_image(widget_point) {
                 let before = DocumentSnapshot::capture(&state);
+                let color = if tool == Tool::Highlight {
+                    with_opacity(state.color, state.highlight_opacity)
+                } else {
+                    state.color
+                };
                 state.active = Some(ActiveAnnotation {
                     tool,
                     start,
                     end: start,
                     points: vec![start],
-                    color: state.color,
+                    color,
                     before,
                 });
                 begin_area.queue_draw();
@@ -536,6 +553,14 @@ impl AnnotationCanvas {
             .map(|point| cursor_for_position(&state, self.area.width(), self.area.height(), point))
             .unwrap_or_else(|| tool_cursor(tool));
         self.area.set_cursor_from_name(Some(cursor));
+    }
+
+    pub fn set_blur_sigma(&self, sigma: f32) {
+        self.state.borrow_mut().blur_sigma = sigma.clamp(1.0, 40.0);
+    }
+
+    pub fn set_highlight_opacity(&self, opacity: f64) {
+        self.state.borrow_mut().highlight_opacity = opacity.clamp(0.05, 0.9);
     }
 
     pub fn add_text(&self, position: Point, value: String) {
@@ -828,6 +853,7 @@ fn finish_drag(state: &mut CanvasState) -> bool {
         color,
         before,
     } = active;
+    let blur_sigma = state.blur_sigma;
     let kind = match tool {
         Tool::Pen => AnnotationKind::Pen(points),
         Tool::Arrow => AnnotationKind::Arrow { start, end },
@@ -840,6 +866,13 @@ fn finish_drag(state: &mut CanvasState) -> bool {
             };
             AnnotationKind::Pixelate { bounds, mosaic }
         }
+        Tool::Blur => {
+            let Some(blurred) = create_blurred_region(image, bounds, blur_sigma) else {
+                return false;
+            };
+            AnnotationKind::Blur { bounds, blurred }
+        }
+        Tool::Highlight => AnnotationKind::Highlight(bounds),
         Tool::Text | Tool::Select | Tool::Number => return false,
     };
     state.annotations.push(Annotation { kind, color });
@@ -930,7 +963,9 @@ fn tool_cursor(tool: Tool) -> &'static str {
         | Tool::Rectangle
         | Tool::Ellipse
         | Tool::Number
-        | Tool::Pixelate => "crosshair",
+        | Tool::Pixelate
+        | Tool::Blur
+        | Tool::Highlight => "crosshair",
     }
 }
 
@@ -1014,6 +1049,10 @@ fn recolor_selected(state: &mut CanvasState, color: Color) -> bool {
     false
 }
 
+fn with_opacity(color: Color, opacity: f64) -> Color {
+    Color(color.0, color.1, color.2, opacity.clamp(0.0, 1.0))
+}
+
 fn annotation_contains(annotation: &Annotation, point: Point, tolerance: f64) -> bool {
     match &annotation.kind {
         AnnotationKind::Pen(points) => {
@@ -1027,9 +1066,10 @@ fn annotation_contains(annotation: &Annotation, point: Point, tolerance: f64) ->
         AnnotationKind::Arrow { start, end } | AnnotationKind::Line { start, end } => {
             distance_to_segment(point, *start, *end) <= tolerance
         }
-        AnnotationKind::Rectangle(bounds) | AnnotationKind::Pixelate { bounds, .. } => {
-            expanded(*bounds, tolerance).contains(point)
-        }
+        AnnotationKind::Rectangle(bounds)
+        | AnnotationKind::Pixelate { bounds, .. }
+        | AnnotationKind::Blur { bounds, .. }
+        | AnnotationKind::Highlight(bounds) => expanded(*bounds, tolerance).contains(point),
         AnnotationKind::Ellipse(bounds) => expanded(*bounds, tolerance).contains(point),
         AnnotationKind::Text { .. } => annotation_bounds(annotation).contains(point),
         AnnotationKind::Image { bounds, .. } => bounds.contains(point),
@@ -1166,6 +1206,11 @@ fn resized_annotation(annotation: &Annotation, anchor: Point, dragged: Point) ->
             bounds: resized_bounds,
             mosaic: mosaic.clone(),
         },
+        AnnotationKind::Blur { blurred, .. } => AnnotationKind::Blur {
+            bounds: resized_bounds,
+            blurred: blurred.clone(),
+        },
+        AnnotationKind::Highlight(_) => AnnotationKind::Highlight(resized_bounds),
     };
     Annotation {
         kind,
@@ -1214,6 +1259,11 @@ fn translated_annotation(annotation: &Annotation, delta: Point) -> Annotation {
             bounds: move_bounds(*bounds),
             mosaic: mosaic.clone(),
         },
+        AnnotationKind::Blur { bounds, blurred } => AnnotationKind::Blur {
+            bounds: move_bounds(*bounds),
+            blurred: blurred.clone(),
+        },
+        AnnotationKind::Highlight(bounds) => AnnotationKind::Highlight(move_bounds(*bounds)),
     };
     Annotation {
         kind,
@@ -1236,6 +1286,53 @@ fn create_mosaic(image: &Pixbuf, bounds: Bounds) -> Option<Pixbuf> {
     let cells_w = (width / 12).max(1);
     let cells_h = (height / 12).max(1);
     crop.scale_simple(cells_w, cells_h, InterpType::Bilinear)
+}
+
+fn create_blurred_region(image: &Pixbuf, bounds: Bounds, sigma: f32) -> Option<Pixbuf> {
+    let x = bounds.x.floor().max(0.0) as i32;
+    let y = bounds.y.floor().max(0.0) as i32;
+    let right = (bounds.x + bounds.width).ceil().min(image.width() as f64) as i32;
+    let bottom = (bounds.y + bounds.height).ceil().min(image.height() as f64) as i32;
+    let width = right - x;
+    let height = bottom - y;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+
+    let crop = image.new_subpixbuf(x, y, width, height);
+    let channels = crop.n_channels() as usize;
+    let rowstride = crop.rowstride() as usize;
+    let pixels = crop.read_pixel_bytes();
+    let pixels = pixels.as_ref();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in 0..height as usize {
+        for column in 0..width as usize {
+            let offset = row * rowstride + column * channels;
+            let alpha = if channels == 4 {
+                pixels[offset + 3]
+            } else {
+                255
+            };
+            rgba.extend_from_slice(&[
+                pixels[offset],
+                pixels[offset + 1],
+                pixels[offset + 2],
+                alpha,
+            ]);
+        }
+    }
+    let rgba = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width as u32, height as u32, rgba)?;
+    let blurred = image::imageops::blur(&rgba, sigma.max(0.1));
+    let bytes = gtk::glib::Bytes::from_owned(blurred.into_raw());
+    Some(Pixbuf::from_bytes(
+        &bytes,
+        gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        width,
+        height,
+        width * 4,
+    ))
 }
 
 pub struct RenderedImage {
@@ -1368,18 +1465,19 @@ fn draw_annotation(context: &gtk::cairo::Context, annotation: &Annotation, scale
             size,
         } => draw_text(context, *position, value, *size, scale),
         AnnotationKind::Image { bounds, image } => {
-            let _ = context.save();
-            context.translate(bounds.x, bounds.y);
-            context.scale(
-                bounds.width / image.width() as f64,
-                bounds.height / image.height() as f64,
-            );
-            context.set_source_pixbuf(image, 0.0, 0.0);
-            let _ = context.paint();
-            let _ = context.restore();
+            draw_pixbuf_in_bounds(context, *bounds, image);
         }
         AnnotationKind::Pixelate { bounds, mosaic } => {
             draw_mosaic(context, *bounds, mosaic);
+        }
+        AnnotationKind::Blur { bounds, blurred } => {
+            draw_pixbuf_in_bounds(context, *bounds, blurred);
+        }
+        AnnotationKind::Highlight(bounds) => {
+            let _ = context.save();
+            context.rectangle(bounds.x, bounds.y, bounds.width, bounds.height);
+            let _ = context.fill();
+            let _ = context.restore();
         }
     }
 }
@@ -1397,16 +1495,38 @@ fn draw_active(context: &gtk::cairo::Context, active: &ActiveAnnotation, scale: 
             context.line_to(active.end.x, active.end.y);
             let _ = context.stroke();
         }
-        Tool::Rectangle | Tool::Pixelate => {
+        Tool::Rectangle | Tool::Pixelate | Tool::Blur => {
             let bounds = Bounds::from_points(active.start, active.end);
             context.set_dash(&[8.0 / scale, 5.0 / scale], 0.0);
             context.rectangle(bounds.x, bounds.y, bounds.width, bounds.height);
             let _ = context.stroke();
             context.set_dash(&[], 0.0);
         }
+        Tool::Highlight => {
+            let bounds = Bounds::from_points(active.start, active.end);
+            let _ = context.save();
+            context.rectangle(bounds.x, bounds.y, bounds.width, bounds.height);
+            let _ = context.fill_preserve();
+            context.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+            context.set_line_width(1.5 / scale);
+            let _ = context.stroke();
+            let _ = context.restore();
+        }
         Tool::Ellipse => draw_ellipse(context, Bounds::from_points(active.start, active.end)),
         Tool::Text | Tool::Select | Tool::Number => {}
     }
+}
+
+fn draw_pixbuf_in_bounds(context: &gtk::cairo::Context, bounds: Bounds, pixbuf: &Pixbuf) {
+    let _ = context.save();
+    context.translate(bounds.x, bounds.y);
+    context.scale(
+        bounds.width / pixbuf.width() as f64,
+        bounds.height / pixbuf.height() as f64,
+    );
+    context.set_source_pixbuf(pixbuf, 0.0, 0.0);
+    let _ = context.paint();
+    let _ = context.restore();
 }
 
 fn annotation_bounds(annotation: &Annotation) -> Bounds {
@@ -1444,7 +1564,9 @@ fn annotation_bounds(annotation: &Annotation) -> Bounds {
         AnnotationKind::Rectangle(bounds)
         | AnnotationKind::Ellipse(bounds)
         | AnnotationKind::Image { bounds, .. }
-        | AnnotationKind::Pixelate { bounds, .. } => *bounds,
+        | AnnotationKind::Pixelate { bounds, .. }
+        | AnnotationKind::Blur { bounds, .. }
+        | AnnotationKind::Highlight(bounds) => *bounds,
         AnnotationKind::Text {
             position,
             value,
@@ -1979,5 +2101,55 @@ mod tests {
 
         assert_eq!((rendered.width, rendered.height), (24, 12));
         assert_eq!(&rendered.rgba[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blur_processes_only_the_selected_region_at_full_dimensions() {
+        let width = 9;
+        let height = 9;
+        let mut pixels = vec![255; width * height * 4];
+        let center = (4 * width + 4) * 4;
+        pixels[center..center + 4].copy_from_slice(&[0, 0, 0, 255]);
+        let bytes = gtk::glib::Bytes::from_owned(pixels);
+        let image = Pixbuf::from_bytes(
+            &bytes,
+            gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            width as i32,
+            height as i32,
+            width as i32 * 4,
+        );
+
+        let blurred = create_blurred_region(
+            &image,
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: width as f64,
+                height: height as f64,
+            },
+            1.5,
+        )
+        .unwrap();
+        let result = blurred.read_pixel_bytes();
+        let result = result.as_ref();
+
+        assert_eq!(
+            (blurred.width(), blurred.height()),
+            (width as i32, height as i32)
+        );
+        assert!(result[center] > 0);
+        assert!(result[center] < 255);
+        assert!(result[(4 * width + 3) * 4] > 0);
+    }
+
+    #[test]
+    fn highlight_opacity_is_clamped_and_applied_to_color() {
+        assert_eq!(
+            with_opacity(Color(0.2, 0.4, 0.6, 1.0), 0.35),
+            Color(0.2, 0.4, 0.6, 0.35)
+        );
+        assert_eq!(with_opacity(Color::DEFAULT, 1.5).3, 1.0);
     }
 }
