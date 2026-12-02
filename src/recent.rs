@@ -187,6 +187,25 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reflects_new_and_removed_images() {
+        let home = test_directory("recent-refresh");
+        let screenshots = home.join("Pictures/Screenshots");
+        fs::create_dir_all(&screenshots).unwrap();
+        let old = screenshots.join("old.png");
+        let new = screenshots.join("new.png");
+        create_image(&old, 100);
+        assert_eq!(
+            discover_recent_images(Some(&home), None, None),
+            vec![old.clone()]
+        );
+
+        fs::remove_file(old).unwrap();
+        create_image(&new, 200);
+        assert_eq!(discover_recent_images(Some(&home), None, None), vec![new]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn pictures_fallback_is_non_recursive() {
         let home = test_directory("recent-fallback");
         let pictures = home.join("Pictures");

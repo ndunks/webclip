@@ -71,6 +71,12 @@ fn build_ui(app: &adw::Application) -> AppSession {
     let close_guard = Rc::new(Cell::new(false));
 
     let header = adw::HeaderBar::new();
+    let back_button = gtk::Button::builder()
+        .icon_name("go-previous-symbolic")
+        .tooltip_text("Back to image selection")
+        .visible(false)
+        .build();
+    header.pack_start(&back_button);
     let open_button = gtk::Button::builder()
         .icon_name("document-open-symbolic")
         .tooltip_text("Open an image")
@@ -148,55 +154,14 @@ fn build_ui(app: &adw::Application) -> AppSession {
         .homogeneous(true)
         .hexpand(true)
         .build();
-    let recent_images = recent::recent_screenshots();
-    if recent_images.is_empty() {
-        let empty_recent = gtk::Label::new(Some("No recent screenshots found"));
-        empty_recent.add_css_class("dim-label");
-        empty_recent.set_halign(gtk::Align::Start);
-        recent_grid.insert(&empty_recent, -1);
-    } else {
-        for path in recent_images.iter().take(4) {
-            let recent_button = gtk::Button::new();
-            recent_button.add_css_class("flat");
-            recent_button.set_tooltip_text(Some(&path.to_string_lossy()));
-
-            let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            let thumbnail = gtk::Picture::new();
-            thumbnail.set_can_shrink(true);
-            thumbnail.set_keep_aspect_ratio(true);
-            thumbnail.set_size_request(200, 128);
-            thumbnail.set_alternative_text(Some("Screenshot preview"));
-            let filename = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Screenshot");
-            let name_label = gtk::Label::new(Some(filename));
-            name_label.set_max_width_chars(24);
-            name_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            tile.append(&thumbnail);
-            tile.append(&name_label);
-            recent_button.set_child(Some(&tile));
-
-            let image_path = path.clone();
-            let window = window.clone();
-            let canvas = canvas.clone();
-            let stack = stack.clone();
-            let status = status.clone();
-            let source_path = source_path.clone();
-            recent_button.connect_clicked(move |_| {
-                open_image_widgets(
-                    &window,
-                    &canvas,
-                    &stack,
-                    &status,
-                    &source_path,
-                    image_path.clone(),
-                );
-            });
-            load_thumbnail(&thumbnail, path.clone());
-            recent_grid.insert(&recent_button, -1);
-        }
-    }
+    refresh_recent_grid(
+        &recent_grid,
+        &window,
+        &canvas,
+        &stack,
+        &status,
+        &source_path,
+    );
     start_page.append(&recent_grid);
     start_page.append(&status);
 
@@ -353,11 +318,13 @@ fn build_ui(app: &adw::Application) -> AppSession {
 
     canvas.connect_state_changed({
         let window = window.clone();
+        let back_button = back_button.clone();
         let undo_button = undo_button.clone();
         let redo_button = redo_button.clone();
         let save_button = save_button.clone();
         let copy_button = copy_button.clone();
         move |dirty, can_undo, can_redo, has_image| {
+            back_button.set_visible(has_image);
             undo_button.set_sensitive(can_undo);
             redo_button.set_sensitive(can_redo);
             save_button.set_sensitive(has_image);
@@ -382,6 +349,50 @@ fn build_ui(app: &adw::Application) -> AppSession {
 
     toolbar.set_content(Some(&stack));
     window.set_content(Some(&toolbar));
+
+    let return_to_start: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let stack = stack.clone();
+        let status = status.clone();
+        let source_path = source_path.clone();
+        let recent_grid = recent_grid.clone();
+        Rc::new(move || {
+            canvas.clear_image();
+            *source_path.borrow_mut() = None;
+            status.set_text("");
+            window.set_title(Some("WebClip"));
+            refresh_recent_grid(
+                &recent_grid,
+                &window,
+                &canvas,
+                &stack,
+                &status,
+                &source_path,
+            );
+            stack.set_visible_child_name("start");
+        })
+    };
+    back_button.connect_clicked({
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let source_path = source_path.clone();
+        let status = status.clone();
+        move |_| {
+            if canvas.is_dirty() {
+                show_unsaved_dialog(
+                    &window,
+                    &canvas,
+                    &source_path,
+                    &status,
+                    "Save your changes before returning to image selection?",
+                    return_to_start.clone(),
+                );
+            } else {
+                return_to_start();
+            }
+        }
+    });
 
     let clipboard_texture = Rc::new(RefCell::new(None));
     if let Some(display) = gtk::gdk::Display::default() {
@@ -470,7 +481,7 @@ fn build_ui(app: &adw::Application) -> AppSession {
         let canvas = canvas.clone();
         let source_path = source_path.clone();
         let status = status.clone();
-        move |_| save_document(&window, &canvas, &source_path, &status, false, false)
+        move |_| save_document(&window, &canvas, &source_path, &status, false, None)
     });
     choose_button.connect_clicked({
         let open_image_dialog = open_image_dialog.clone();
@@ -521,7 +532,7 @@ fn build_ui(app: &adw::Application) -> AppSession {
                 canvas.redo();
                 gtk::glib::Propagation::Stop
             } else if control && key == gtk::gdk::Key::s {
-                save_document(&window, &canvas, &source_path, &status, shift, false);
+                save_document(&window, &canvas, &source_path, &status, shift, None);
                 gtk::glib::Propagation::Stop
             } else if (key == gtk::gdk::Key::BackSpace || key == gtk::gdk::Key::Delete)
                 && canvas.delete_selected()
@@ -546,7 +557,20 @@ fn build_ui(app: &adw::Application) -> AppSession {
             if !canvas.is_dirty() {
                 return gtk::glib::Propagation::Proceed;
             }
-            show_unsaved_dialog(window, &canvas, &source_path, &status, &close_guard);
+            let window_for_close = window.clone();
+            let close_guard = close_guard.clone();
+            let close: Rc<dyn Fn()> = Rc::new(move || {
+                close_guard.set(true);
+                window_for_close.close();
+            });
+            show_unsaved_dialog(
+                window,
+                &canvas,
+                &source_path,
+                &status,
+                "Save your changes before closing WebClip?",
+                close,
+            );
             gtk::glib::Propagation::Stop
         }
     });
@@ -586,6 +610,7 @@ fn open_image_widgets(
     let stack = stack.clone();
     let status = status.clone();
     let source_path = source_path.clone();
+    let image_generation = canvas.image_generation();
     gtk::glib::MainContext::default().spawn_local(async move {
         let file = gtk::gio::File::for_path(&path);
         let result = async {
@@ -594,6 +619,9 @@ fn open_image_widgets(
         }
         .await;
 
+        if canvas.image_generation() != image_generation {
+            return;
+        }
         match result {
             Ok(pixbuf) => {
                 canvas.set_image(pixbuf);
@@ -627,8 +655,13 @@ fn open_clipboard_texture(
     let stack = stack.clone();
     let status = status.clone();
     let source_path = source_path.clone();
+    let image_generation = canvas.image_generation();
     gtk::glib::MainContext::default().spawn_local(async move {
-        match gdk_pixbuf::Pixbuf::from_stream_future(&stream).await {
+        let result = gdk_pixbuf::Pixbuf::from_stream_future(&stream).await;
+        if canvas.image_generation() != image_generation {
+            return;
+        }
+        match result {
             Ok(pixbuf) => {
                 if canvas.has_image() {
                     if !canvas.add_image_overlay(pixbuf) {
@@ -654,7 +687,7 @@ fn save_document(
     source_path: &Rc<RefCell<Option<PathBuf>>>,
     status: &gtk::Label,
     force_save_as: bool,
-    close_after_save: bool,
+    after_save: Option<Rc<dyn Fn()>>,
 ) {
     if !canvas.has_image() {
         status.set_text("Open an image before saving.");
@@ -665,11 +698,11 @@ fn save_document(
     if !force_save_as && path.as_deref().is_some_and(has_supported_extension) {
         let path = path.unwrap();
         match save_to_path(canvas, &path) {
-            Ok(()) => finish_save(window, canvas, source_path, status, path, close_after_save),
+            Ok(()) => finish_save(window, canvas, source_path, status, path, after_save),
             Err(error) => status.set_text(&format!("Could not save image: {error}")),
         }
     } else {
-        show_save_dialog(window, canvas, source_path, status, close_after_save);
+        show_save_dialog(window, canvas, source_path, status, after_save);
     }
 }
 
@@ -678,7 +711,7 @@ fn show_save_dialog(
     canvas: &AnnotationCanvas,
     source_path: &Rc<RefCell<Option<PathBuf>>>,
     status: &gtk::Label,
-    close_after_save: bool,
+    after_save: Option<Rc<dyn Fn()>>,
 ) {
     let dialog = gtk::FileChooserNative::new(
         Some("Save Annotated Image"),
@@ -722,7 +755,7 @@ fn show_save_dialog(
                             &source_path,
                             &status,
                             path,
-                            close_after_save,
+                            after_save.clone(),
                         ),
                         Err(error) => status.set_text(&format!("Could not save image: {error}")),
                     }
@@ -764,7 +797,7 @@ fn finish_save(
     source_path: &Rc<RefCell<Option<PathBuf>>>,
     status: &gtk::Label,
     path: PathBuf,
-    close_after_save: bool,
+    after_save: Option<Rc<dyn Fn()>>,
 ) {
     *source_path.borrow_mut() = Some(path.clone());
     canvas.mark_saved();
@@ -774,8 +807,8 @@ fn finish_save(
         .unwrap_or_else(|| "WebClip".to_string());
     window.set_title(Some(&title));
     status.set_text(&format!("Saved {}", path.display()));
-    if close_after_save {
-        window.close();
+    if let Some(after_save) = after_save {
+        after_save();
     }
 }
 
@@ -832,12 +865,10 @@ fn show_unsaved_dialog(
     canvas: &AnnotationCanvas,
     source_path: &Rc<RefCell<Option<PathBuf>>>,
     status: &gtk::Label,
-    close_guard: &Rc<Cell<bool>>,
+    message: &str,
+    proceed: Rc<dyn Fn()>,
 ) {
-    let dialog = adw::AlertDialog::new(
-        Some("Unsaved Changes"),
-        Some("Save your changes before closing WebClip?"),
-    );
+    let dialog = adw::AlertDialog::new(Some("Unsaved Changes"), Some(message));
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("discard", "Discard");
     dialog.add_response("save", "Save");
@@ -849,17 +880,20 @@ fn show_unsaved_dialog(
     let canvas = canvas.clone();
     let source_path = source_path.clone();
     let status = status.clone();
-    let close_guard = close_guard.clone();
     let parent = window.clone();
     dialog.choose(
         Some(&parent),
         None::<&gtk::gio::Cancellable>,
         move |response| match response.as_str() {
-            "save" => save_document(&window, &canvas, &source_path, &status, false, true),
-            "discard" => {
-                close_guard.set(true);
-                window.close();
-            }
+            "save" => save_document(
+                &window,
+                &canvas,
+                &source_path,
+                &status,
+                false,
+                Some(proceed),
+            ),
+            "discard" => proceed(),
             _ => {}
         },
     );
@@ -907,6 +941,67 @@ fn show_text_dialog(
         dialog.close();
     });
     dialog.present();
+}
+
+fn refresh_recent_grid(
+    grid: &gtk::FlowBox,
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    stack: &gtk::Stack,
+    status: &gtk::Label,
+    source_path: &Rc<RefCell<Option<PathBuf>>>,
+) {
+    while let Some(child) = grid.first_child() {
+        grid.remove(&child);
+    }
+    let recent_images = recent::recent_screenshots();
+    if recent_images.is_empty() {
+        let empty_recent = gtk::Label::new(Some("No recent screenshots found"));
+        empty_recent.add_css_class("dim-label");
+        empty_recent.set_halign(gtk::Align::Start);
+        grid.insert(&empty_recent, -1);
+    } else {
+        for path in recent_images.into_iter().take(4) {
+            let recent_button = gtk::Button::new();
+            recent_button.add_css_class("flat");
+            recent_button.set_tooltip_text(Some(&path.to_string_lossy()));
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            let thumbnail = gtk::Picture::new();
+            thumbnail.set_can_shrink(true);
+            thumbnail.set_keep_aspect_ratio(true);
+            thumbnail.set_size_request(200, 128);
+            thumbnail.set_alternative_text(Some("Screenshot preview"));
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Screenshot");
+            let name_label = gtk::Label::new(Some(filename));
+            name_label.set_max_width_chars(24);
+            name_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            tile.append(&thumbnail);
+            tile.append(&name_label);
+            recent_button.set_child(Some(&tile));
+
+            let image_path = path.clone();
+            let window = window.clone();
+            let canvas = canvas.clone();
+            let stack = stack.clone();
+            let status = status.clone();
+            let source_path = source_path.clone();
+            recent_button.connect_clicked(move |_| {
+                open_image_widgets(
+                    &window,
+                    &canvas,
+                    &stack,
+                    &status,
+                    &source_path,
+                    image_path.clone(),
+                );
+            });
+            load_thumbnail(&thumbnail, path);
+            grid.insert(&recent_button, -1);
+        }
+    }
 }
 
 fn load_thumbnail(picture: &gtk::Picture, path: PathBuf) {

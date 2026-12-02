@@ -274,6 +274,7 @@ struct ResizingAnnotation {
 #[derive(Default)]
 struct CanvasState {
     image: Option<Pixbuf>,
+    image_generation: u64,
     annotations: Vec<Annotation>,
     undo_stack: Vec<DocumentSnapshot>,
     redo_stack: Vec<DocumentSnapshot>,
@@ -291,6 +292,25 @@ struct CanvasState {
     next_number: u32,
     blur_sigma: f32,
     highlight_opacity: f64,
+}
+
+impl CanvasState {
+    fn reset_image(&mut self, image: Option<Pixbuf>) {
+        self.image = image;
+        self.image_generation = self.image_generation.wrapping_add(1);
+        self.annotations.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.dirty = false;
+        self.revision = 0;
+        self.saved_revision = 0;
+        self.next_revision = 1;
+        self.active = None;
+        self.selected = None;
+        self.moving = None;
+        self.resizing = None;
+        self.next_number = 1;
+    }
 }
 
 #[derive(Clone)]
@@ -488,6 +508,10 @@ impl AnnotationCanvas {
         self.state.borrow().dirty
     }
 
+    pub fn image_generation(&self) -> u64 {
+        self.state.borrow().image_generation
+    }
+
     pub fn undo(&self) -> bool {
         let changed = undo_state(&mut self.state.borrow_mut());
         if changed {
@@ -525,22 +549,15 @@ impl AnnotationCanvas {
     }
 
     pub fn set_image(&self, image: Pixbuf) {
-        {
-            let mut state = self.state.borrow_mut();
-            state.image = Some(image);
-            state.annotations.clear();
-            state.undo_stack.clear();
-            state.redo_stack.clear();
-            state.dirty = false;
-            state.revision = 0;
-            state.saved_revision = 0;
-            state.next_revision = 1;
-            state.active = None;
-            state.selected = None;
-            state.moving = None;
-            state.resizing = None;
-            state.next_number = 1;
-        }
+        self.reset_image(Some(image));
+    }
+
+    pub fn clear_image(&self) {
+        self.reset_image(None);
+    }
+
+    fn reset_image(&self, image: Option<Pixbuf>) {
+        self.state.borrow_mut().reset_image(image);
         self.area.queue_draw();
         self.notify_state_changed();
     }
@@ -2034,6 +2051,32 @@ mod tests {
         assert_eq!(state.annotations[0].color, new_color);
         assert_eq!(state.annotations[1].color, Color::DEFAULT);
         assert_eq!(state.color, new_color);
+    }
+
+    #[test]
+    fn resetting_image_clears_document_history_and_invalidates_loads() {
+        let mut state = CanvasState {
+            next_number: 1,
+            tool: Some(Tool::Pen),
+            ..CanvasState::default()
+        };
+        state.reset_image(Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 2, 2));
+        let generation = state.image_generation;
+        append_number(&mut state, Point { x: 10.0, y: 20.0 });
+        append_number(&mut state, Point { x: 30.0, y: 40.0 });
+        assert!(undo_state(&mut state));
+
+        state.reset_image(None);
+
+        assert!(state.image.is_none());
+        assert!(state.annotations.is_empty());
+        assert!(state.undo_stack.is_empty());
+        assert!(state.redo_stack.is_empty());
+        assert!(!state.dirty);
+        assert!(state.selected.is_none());
+        assert_eq!(state.next_number, 1);
+        assert_ne!(state.image_generation, generation);
+        assert!(matches!(state.tool, Some(Tool::Pen)));
     }
 
     #[test]
