@@ -2,7 +2,7 @@ mod canvas;
 mod recent;
 
 use adw::prelude::*;
-use canvas::{AnnotationCanvas, Point, Tool};
+use canvas::{AnnotationCanvas, TextRequest, Tool};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -208,12 +208,14 @@ fn build_ui(app: &adw::Application) -> AppSession {
     tool_row.set_margin_bottom(6);
 
     let tools = [
+        (Tool::Select, "edit-select-all-symbolic", "Select and move"),
         (Tool::Pen, "draw-freehand-symbolic", "Pen"),
         (Tool::Arrow, "draw-arrow-symbolic", "Arrow"),
         (Tool::Line, "draw-line-symbolic", "Line"),
         (Tool::Rectangle, "draw-rectangle-symbolic", "Rectangle"),
         (Tool::Ellipse, "draw-ellipse-symbolic", "Ellipse"),
         (Tool::Text, "insert-text-symbolic", "Text"),
+        (Tool::Number, "format-list-numbered-symbolic", "Number"),
         (Tool::Pixelate, "view-grid-symbolic", "Pixelate"),
     ];
     let mut group: Option<gtk::ToggleButton> = None;
@@ -236,6 +238,16 @@ fn build_ui(app: &adw::Application) -> AppSession {
         });
         tool_row.append(&button);
     }
+    let color_button = gtk::ColorButton::new();
+    color_button.set_title("Annotation color");
+    color_button.set_tooltip_text(Some("Annotation color"));
+    let default_color = gtk::gdk::RGBA::new(0.92, 0.18, 0.14, 1.0);
+    color_button.set_rgba(&default_color);
+    let canvas_for_color = canvas.clone();
+    color_button.connect_color_set(move |button| {
+        canvas_for_color.set_color(button.rgba());
+    });
+    tool_row.append(&color_button);
     editor_page.append(&tool_row);
     editor_page.append(&image_view);
     stack.add_named(&editor_page, Some("image"));
@@ -334,15 +346,20 @@ fn build_ui(app: &adw::Application) -> AppSession {
     canvas.connect_text_request({
         let window = window.clone();
         let canvas = canvas.clone();
-        move |position| show_text_dialog(&window, &canvas, position)
+        move |request| show_text_dialog(&window, &canvas, request)
     });
 
     let key_controller = gtk::EventControllerKey::new();
     key_controller.connect_key_pressed({
         let paste_image = paste_image.clone();
+        let canvas = canvas.clone();
         move |_, key, _, modifiers| {
             if key == gtk::gdk::Key::v && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
                 paste_image();
+                gtk::glib::Propagation::Stop
+            } else if (key == gtk::gdk::Key::BackSpace || key == gtk::gdk::Key::Delete)
+                && canvas.delete_selected()
+            {
                 gtk::glib::Propagation::Stop
             } else {
                 gtk::glib::Propagation::Proceed
@@ -423,9 +440,16 @@ fn open_clipboard_texture(
     gtk::glib::MainContext::default().spawn_local(async move {
         match gdk_pixbuf::Pixbuf::from_stream_future(&stream).await {
             Ok(pixbuf) => {
-                canvas.set_image(pixbuf);
-                stack.set_visible_child_name("image");
-                window.set_title(Some("Clipboard Content"));
+                if canvas.has_image() {
+                    if !canvas.add_image_overlay(pixbuf) {
+                        status.set_text("Could not paste clipboard image onto the canvas.");
+                        return;
+                    }
+                } else {
+                    canvas.set_image(pixbuf);
+                    stack.set_visible_child_name("image");
+                    window.set_title(Some("Clipboard Content"));
+                }
                 status.set_text("");
             }
             Err(error) => status.set_text(&format!("Could not open clipboard image: {error}")),
@@ -433,7 +457,11 @@ fn open_clipboard_texture(
     });
 }
 
-fn show_text_dialog(window: &adw::ApplicationWindow, canvas: &AnnotationCanvas, position: Point) {
+fn show_text_dialog(
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    request: TextRequest,
+) {
     let dialog = gtk::Dialog::builder()
         .title("Add Text")
         .transient_for(window)
@@ -452,6 +480,9 @@ fn show_text_dialog(window: &adw::ApplicationWindow, canvas: &AnnotationCanvas, 
     text_view.set_bottom_margin(12);
     text_view.set_left_margin(12);
     text_view.set_right_margin(12);
+    if let TextRequest::Edit(_, value) = &request {
+        text_view.buffer().set_text(value);
+    }
     dialog.content_area().append(&text_view);
 
     let canvas = canvas.clone();
@@ -459,7 +490,11 @@ fn show_text_dialog(window: &adw::ApplicationWindow, canvas: &AnnotationCanvas, 
         if response == gtk::ResponseType::Accept {
             let buffer = text_view.buffer();
             let (start, end) = buffer.bounds();
-            canvas.add_text(position, buffer.text(&start, &end, true).to_string());
+            let value = buffer.text(&start, &end, true).to_string();
+            match request {
+                TextRequest::Add(position) => canvas.add_text(position, value),
+                TextRequest::Edit(index, _) => canvas.replace_text(index, value),
+            }
         }
         dialog.close();
     });

@@ -6,13 +6,20 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tool {
+    Select,
     Pen,
     Arrow,
     Line,
     Rectangle,
     Ellipse,
     Text,
+    Number,
     Pixelate,
+}
+
+pub enum TextRequest {
+    Add(Point),
+    Edit(usize, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,7 +117,7 @@ impl ImageTransform {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Color(f64, f64, f64, f64);
 
 impl Color {
@@ -121,15 +128,38 @@ impl Color {
     }
 }
 
+impl Default for Color {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone)]
 enum AnnotationKind {
     Pen(Vec<Point>),
-    Arrow { start: Point, end: Point },
-    Line { start: Point, end: Point },
+    Arrow {
+        start: Point,
+        end: Point,
+    },
+    Line {
+        start: Point,
+        end: Point,
+    },
     Rectangle(Bounds),
     Ellipse(Bounds),
-    Text { position: Point, value: String },
-    Pixelate { bounds: Bounds, mosaic: Pixbuf },
+    Text {
+        position: Point,
+        value: String,
+        size: f64,
+    },
+    Image {
+        bounds: Bounds,
+        image: Pixbuf,
+    },
+    Pixelate {
+        bounds: Bounds,
+        mosaic: Pixbuf,
+    },
 }
 
 #[derive(Clone)]
@@ -143,6 +173,37 @@ struct ActiveAnnotation {
     start: Point,
     end: Point,
     points: Vec<Point>,
+    color: Color,
+}
+
+struct MovingAnnotation {
+    index: usize,
+    original: Annotation,
+}
+
+#[derive(Clone, Copy)]
+enum ResizeHandle {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl ResizeHandle {
+    fn cursor_name(self) -> &'static str {
+        match self {
+            Self::TopLeft | Self::BottomRight => "nwse-resize",
+            Self::TopRight | Self::BottomLeft => "nesw-resize",
+        }
+    }
+}
+
+struct ResizingAnnotation {
+    index: usize,
+    original: Annotation,
+    pointer_start: Point,
+    anchor: Point,
+    handle: ResizeHandle,
 }
 
 #[derive(Default)]
@@ -150,7 +211,13 @@ struct CanvasState {
     image: Option<Pixbuf>,
     annotations: Vec<Annotation>,
     active: Option<ActiveAnnotation>,
+    selected: Option<usize>,
+    moving: Option<MovingAnnotation>,
+    resizing: Option<ResizingAnnotation>,
+    last_pointer: Option<Point>,
     tool: Option<Tool>,
+    color: Color,
+    next_number: u32,
 }
 
 #[derive(Clone)]
@@ -169,13 +236,30 @@ impl AnnotationCanvas {
         area.set_focusable(true);
 
         let state = Rc::new(RefCell::new(CanvasState {
-            tool: Some(Tool::Pen),
+            tool: Some(Tool::Select),
+            color: Color::DEFAULT,
+            next_number: 1,
             ..CanvasState::default()
         }));
 
         let draw_state = state.clone();
         area.set_draw_func(move |_, context, width, height| {
             draw_canvas(&draw_state.borrow(), context, width, height);
+        });
+
+        let motion = gtk::EventControllerMotion::new();
+        area.add_controller(motion.clone());
+        let motion_state = state.clone();
+        let motion_area = area.clone();
+        motion.connect_motion(move |_, x, y| {
+            let point = Point { x, y };
+            let mut state = motion_state.borrow_mut();
+            state.last_pointer = Some(point);
+            set_cursor_for_position(&motion_area, &state, point);
+        });
+        let leave_area = area.clone();
+        motion.connect_leave(move |_| {
+            leave_area.set_cursor_from_name(Some("default"));
         });
 
         let drag = gtk::GestureDrag::new();
@@ -192,7 +276,7 @@ impl AnnotationCanvas {
             let Some(tool) = state.tool else {
                 return;
             };
-            if tool == Tool::Text {
+            if matches!(tool, Tool::Text | Tool::Number) {
                 return;
             }
             let Some(transform) = ImageTransform::fit(
@@ -203,12 +287,55 @@ impl AnnotationCanvas {
             ) else {
                 return;
             };
-            if let Some(start) = transform.widget_to_image(Point { x, y }) {
+            let widget_point = Point { x, y };
+            state.last_pointer = Some(widget_point);
+            if tool == Tool::Select {
+                let Some(point) = transform.widget_to_image(widget_point) else {
+                    state.selected = None;
+                    state.moving = None;
+                    begin_area.queue_draw();
+                    return;
+                };
+                let selected = selected_or_hit_test(
+                    &state.annotations,
+                    state.selected,
+                    point,
+                    8.0 / transform.scale,
+                );
+                state.selected = selected;
+                state.moving = None;
+                state.resizing = None;
+                if let Some(index) = selected {
+                    let original = state.annotations[index].clone();
+                    if let Some(handle) = resize_handle(&original, point, 10.0 / transform.scale) {
+                        begin_area.set_cursor_from_name(Some(handle.cursor_name()));
+                        state.resizing = Some(ResizingAnnotation {
+                            index,
+                            original,
+                            pointer_start: point,
+                            anchor: opposite_corner(
+                                annotation_bounds(&state.annotations[index]),
+                                handle,
+                            ),
+                            handle,
+                        });
+                    } else {
+                        begin_area.set_cursor_from_name(Some("grabbing"));
+                        state.moving = Some(MovingAnnotation { index, original });
+                    }
+                } else {
+                    begin_area.set_cursor_from_name(Some("default"));
+                }
+                begin_area.queue_draw();
+                return;
+            }
+            if let Some(start) = transform.widget_to_image(widget_point) {
                 state.active = Some(ActiveAnnotation {
                     tool,
                     start,
                     end: start,
                     points: vec![start],
+                    color: state.color,
                 });
                 begin_area.queue_draw();
             }
@@ -237,7 +364,14 @@ impl AnnotationCanvas {
                 offset_x,
                 offset_y,
             );
-            finish_drag(&mut end_state.borrow_mut());
+            let mut state = end_state.borrow_mut();
+            finish_drag(&mut state);
+            if let Some(point) = state.last_pointer {
+                set_cursor_for_position(&end_area, &state, point);
+            } else {
+                end_area
+                    .set_cursor_from_name(Some(tool_cursor(state.tool.unwrap_or(Tool::Select))));
+            }
             end_area.queue_draw();
         });
 
@@ -253,70 +387,211 @@ impl AnnotationCanvas {
         state.image = Some(image);
         state.annotations.clear();
         state.active = None;
+        state.selected = None;
+        state.moving = None;
+        state.resizing = None;
+        state.next_number = 1;
         self.area.queue_draw();
     }
 
     pub fn set_tool(&self, tool: Tool) {
-        self.state.borrow_mut().tool = Some(tool);
-        self.area.set_cursor_from_name(if tool == Tool::Text {
-            Some("text")
-        } else {
-            Some("crosshair")
-        });
+        let mut state = self.state.borrow_mut();
+        state.tool = Some(tool);
+        let cursor = state
+            .last_pointer
+            .map(|point| cursor_for_position(&state, self.area.width(), self.area.height(), point))
+            .unwrap_or_else(|| tool_cursor(tool));
+        self.area.set_cursor_from_name(Some(cursor));
     }
 
     pub fn add_text(&self, position: Point, value: String) {
         if value.trim().is_empty() {
             return;
         }
-        self.state.borrow_mut().annotations.push(Annotation {
-            kind: AnnotationKind::Text { position, value },
-            color: Color::DEFAULT,
+        let mut state = self.state.borrow_mut();
+        let color = state.color;
+        state.annotations.push(Annotation {
+            kind: AnnotationKind::Text {
+                position,
+                value,
+                size: 24.0,
+            },
+            color,
         });
+        state.selected = Some(state.annotations.len() - 1);
         self.area.queue_draw();
     }
 
-    pub fn connect_text_request<F: Fn(Point) + 'static>(&self, callback: F) {
+    pub fn replace_text(&self, index: usize, value: String) {
+        let mut state = self.state.borrow_mut();
+        if let Some(Annotation {
+            kind: AnnotationKind::Text { value: text, .. },
+            ..
+        }) = state.annotations.get_mut(index)
+        {
+            if !value.trim().is_empty() {
+                *text = value;
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    pub fn add_image_overlay(&self, image: Pixbuf) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(background) = state.image.as_ref() else {
+            return false;
+        };
+        let fit = (background.width() as f64 * 0.4 / image.width() as f64)
+            .min(background.height() as f64 * 0.4 / image.height() as f64)
+            .min(1.0);
+        let width = (image.width() as f64 * fit).round().max(1.0) as i32;
+        let height = (image.height() as f64 * fit).round().max(1.0) as i32;
+        let Some(image) = image.scale_simple(width, height, InterpType::Bilinear) else {
+            return false;
+        };
+        let bounds = Bounds {
+            x: (background.width() - width) as f64 / 2.0,
+            y: (background.height() - height) as f64 / 2.0,
+            width: width as f64,
+            height: height as f64,
+        };
+        let color = state.color;
+        state.annotations.push(Annotation {
+            kind: AnnotationKind::Image { bounds, image },
+            color,
+        });
+        state.selected = Some(state.annotations.len() - 1);
+        self.area.queue_draw();
+        true
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.state.borrow().image.is_some()
+    }
+
+    pub fn set_color(&self, color: gtk::gdk::RGBA) {
+        let color = Color(
+            color.red() as f64,
+            color.green() as f64,
+            color.blue() as f64,
+            color.alpha() as f64,
+        );
+        recolor_selected(&mut self.state.borrow_mut(), color);
+        self.area.queue_draw();
+    }
+
+    pub fn delete_selected(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let deleted = remove_selected(&mut state);
+        self.area.queue_draw();
+        deleted
+    }
+
+    pub fn connect_text_request<F: Fn(TextRequest) + 'static>(&self, callback: F) {
         let click = gtk::GestureClick::new();
         click.set_button(1);
         self.area.add_controller(click.clone());
 
         let state = self.state.clone();
         let area = self.area.clone();
-        click.connect_pressed(move |_, _, x, y| {
-            let state = state.borrow();
-            if state.tool != Some(Tool::Text) {
-                return;
-            }
-            let Some(image) = state.image.as_ref() else {
-                return;
-            };
-            let Some(transform) =
-                ImageTransform::fit(image.width(), image.height(), area.width(), area.height())
+        click.connect_pressed(move |_, press_count, x, y| {
+            let mut state = state.borrow_mut();
+            let Some((image_width, image_height)) = state
+                .image
+                .as_ref()
+                .map(|image| (image.width(), image.height()))
             else {
                 return;
             };
-            if let Some(position) = transform.widget_to_image(Point { x, y }) {
-                callback(position);
+            let Some(transform) =
+                ImageTransform::fit(image_width, image_height, area.width(), area.height())
+            else {
+                return;
+            };
+            let Some(position) = transform.widget_to_image(Point { x, y }) else {
+                if state.tool == Some(Tool::Select) {
+                    state.selected = None;
+                    state.moving = None;
+                    state.resizing = None;
+                    area.queue_draw();
+                }
+                return;
+            };
+            if state.tool == Some(Tool::Select) {
+                state.selected = selected_or_hit_test(
+                    &state.annotations,
+                    state.selected,
+                    position,
+                    8.0 / transform.scale,
+                );
+                area.queue_draw();
+                if press_count >= 2 {
+                    if let Some(index) = state.selected {
+                        if let Some(annotation) = state.annotations.get(index) {
+                            if annotation_contains(annotation, position, 4.0 / transform.scale) {
+                                if let AnnotationKind::Text { value, .. } = &annotation.kind {
+                                    callback(TextRequest::Edit(index, value.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if state.tool == Some(Tool::Number) {
+                append_number(&mut state, position);
+                area.queue_draw();
+            } else if state.tool == Some(Tool::Text) {
+                callback(TextRequest::Add(position));
             }
         });
     }
 }
 
 fn update_drag(state: &mut CanvasState, width: i32, height: i32, offset_x: f64, offset_y: f64) {
-    let Some(image) = state.image.as_ref() else {
+    let Some((image_width, image_height)) = state
+        .image
+        .as_ref()
+        .map(|image| (image.width(), image.height()))
+    else {
         return;
     };
-    let Some(transform) = ImageTransform::fit(image.width(), image.height(), width, height) else {
+    let Some(transform) = ImageTransform::fit(image_width, image_height, width, height) else {
         return;
     };
+    let delta = Point {
+        x: offset_x / transform.scale,
+        y: offset_y / transform.scale,
+    };
+    if let Some((index, original, anchor, pointer_start)) = state.resizing.as_ref().map(|resize| {
+        (
+            resize.index,
+            resize.original.clone(),
+            resize.anchor,
+            resize.pointer_start,
+        )
+    }) {
+        let current = Point {
+            x: pointer_start.x + delta.x,
+            y: pointer_start.y + delta.y,
+        };
+        state.annotations[index] = resized_annotation(&original, anchor, current);
+        return;
+    }
+    if let Some(moving) = state.moving.as_ref() {
+        let delta = Point {
+            x: delta.x,
+            y: delta.y,
+        };
+        let annotation = translated_annotation(&moving.original, delta);
+        state.annotations[moving.index] = annotation;
+        return;
+    }
     let Some(active) = state.active.as_mut() else {
         return;
     };
 
     active.end = Point {
-        x: (active.start.x + offset_x / transform.scale).clamp(0.0, image.width() as f64),
-        y: (active.start.y + offset_y / transform.scale).clamp(0.0, image.height() as f64),
+        x: (active.start.x + delta.x).clamp(0.0, image_width as f64),
+        y: (active.start.y + delta.y).clamp(0.0, image_height as f64),
     };
     if active.tool == Tool::Pen {
         let previous = active.points.last().copied().unwrap_or(active.start);
@@ -329,6 +604,12 @@ fn update_drag(state: &mut CanvasState, width: i32, height: i32, offset_x: f64, 
 }
 
 fn finish_drag(state: &mut CanvasState) {
+    if state.resizing.take().is_some() {
+        return;
+    }
+    if state.moving.take().is_some() {
+        return;
+    }
     let Some(active) = state.active.take() else {
         return;
     };
@@ -358,12 +639,346 @@ fn finish_drag(state: &mut CanvasState) {
             };
             AnnotationKind::Pixelate { bounds, mosaic }
         }
-        Tool::Text => return,
+        Tool::Text | Tool::Select | Tool::Number => return,
     };
+    let color = state.color;
+    state.annotations.push(Annotation { kind, color });
+    state.selected = Some(state.annotations.len() - 1);
+}
+
+fn hit_test(annotations: &[Annotation], point: Point, tolerance: f64) -> Option<usize> {
+    annotations
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, annotation)| {
+            annotation_contains(annotation, point, tolerance).then_some(index)
+        })
+}
+
+fn remove_selected(state: &mut CanvasState) -> bool {
+    let Some(index) = state
+        .selected
+        .filter(|index| *index < state.annotations.len())
+    else {
+        state.selected = None;
+        return false;
+    };
+    state.annotations.remove(index);
+    state.selected = None;
+    state.moving = None;
+    state.resizing = None;
+    true
+}
+
+fn selected_or_hit_test(
+    annotations: &[Annotation],
+    selected: Option<usize>,
+    point: Point,
+    tolerance: f64,
+) -> Option<usize> {
+    if let Some(index) = selected {
+        if annotations.get(index).is_some_and(|annotation| {
+            expanded(annotation_bounds(annotation), tolerance).contains(point)
+        }) {
+            return Some(index);
+        }
+    }
+    hit_test(annotations, point, tolerance)
+}
+
+fn tool_cursor(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Select => "default",
+        Tool::Text => "text",
+        Tool::Pen
+        | Tool::Arrow
+        | Tool::Line
+        | Tool::Rectangle
+        | Tool::Ellipse
+        | Tool::Number
+        | Tool::Pixelate => "crosshair",
+    }
+}
+
+fn cursor_for_position(
+    state: &CanvasState,
+    width: i32,
+    height: i32,
+    widget_point: Point,
+) -> &'static str {
+    if let Some(resizing) = state.resizing.as_ref() {
+        return resizing.handle.cursor_name();
+    }
+    if state.moving.is_some() {
+        return "grabbing";
+    }
+
+    let tool = state.tool.unwrap_or(Tool::Select);
+    if state.active.is_some() || tool != Tool::Select {
+        return tool_cursor(tool);
+    }
+    let Some(image) = state.image.as_ref() else {
+        return "default";
+    };
+    let Some(transform) = ImageTransform::fit(image.width(), image.height(), width, height) else {
+        return "default";
+    };
+    let Some(point) = transform.widget_to_image(widget_point) else {
+        return "default";
+    };
+
+    if let Some(index) = state.selected {
+        if let Some(annotation) = state.annotations.get(index) {
+            if let Some(handle) = resize_handle(annotation, point, 10.0 / transform.scale) {
+                return handle.cursor_name();
+            }
+            if annotation_contains(annotation, point, 8.0 / transform.scale) {
+                return "move";
+            }
+        }
+    }
+    if hit_test(&state.annotations, point, 8.0 / transform.scale).is_some() {
+        "grab"
+    } else {
+        "default"
+    }
+}
+
+fn set_cursor_for_position(area: &gtk::DrawingArea, state: &CanvasState, point: Point) {
+    let cursor = cursor_for_position(state, area.width(), area.height(), point);
+    area.set_cursor_from_name(Some(cursor));
+}
+
+fn append_number(state: &mut CanvasState, position: Point) {
+    let value = state.next_number.to_string();
+    state.next_number += 1;
+    let color = state.color;
     state.annotations.push(Annotation {
-        kind,
-        color: Color::DEFAULT,
+        kind: AnnotationKind::Text {
+            position,
+            value,
+            size: 24.0,
+        },
+        color,
     });
+    state.selected = Some(state.annotations.len() - 1);
+}
+
+fn recolor_selected(state: &mut CanvasState, color: Color) {
+    state.color = color;
+    if let Some(index) = state.selected {
+        if let Some(annotation) = state.annotations.get_mut(index) {
+            annotation.color = color;
+        }
+    }
+}
+
+fn annotation_contains(annotation: &Annotation, point: Point, tolerance: f64) -> bool {
+    match &annotation.kind {
+        AnnotationKind::Pen(points) => {
+            points
+                .windows(2)
+                .any(|segment| distance_to_segment(point, segment[0], segment[1]) <= tolerance)
+                || points
+                    .first()
+                    .is_some_and(|first| distance_to_segment(point, *first, *first) <= tolerance)
+        }
+        AnnotationKind::Arrow { start, end } | AnnotationKind::Line { start, end } => {
+            distance_to_segment(point, *start, *end) <= tolerance
+        }
+        AnnotationKind::Rectangle(bounds) | AnnotationKind::Pixelate { bounds, .. } => {
+            expanded(*bounds, tolerance).contains(point)
+        }
+        AnnotationKind::Ellipse(bounds) => expanded(*bounds, tolerance).contains(point),
+        AnnotationKind::Text { .. } => annotation_bounds(annotation).contains(point),
+        AnnotationKind::Image { bounds, .. } => bounds.contains(point),
+    }
+}
+
+fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let length_squared = dx * dx + dy * dy;
+    if length_squared == 0.0 {
+        return ((point.x - start.x).powi(2) + (point.y - start.y).powi(2)).sqrt();
+    }
+    let projection =
+        (((point.x - start.x) * dx + (point.y - start.y) * dy) / length_squared).clamp(0.0, 1.0);
+    let nearest = Point {
+        x: start.x + projection * dx,
+        y: start.y + projection * dy,
+    };
+    ((point.x - nearest.x).powi(2) + (point.y - nearest.y).powi(2)).sqrt()
+}
+
+fn expanded(bounds: Bounds, amount: f64) -> Bounds {
+    Bounds {
+        x: bounds.x - amount,
+        y: bounds.y - amount,
+        width: bounds.width + amount * 2.0,
+        height: bounds.height + amount * 2.0,
+    }
+}
+
+fn resize_handle(annotation: &Annotation, point: Point, tolerance: f64) -> Option<ResizeHandle> {
+    let bounds = expanded(annotation_bounds(annotation), 4.0);
+    [
+        (
+            ResizeHandle::TopLeft,
+            Point {
+                x: bounds.x,
+                y: bounds.y,
+            },
+        ),
+        (
+            ResizeHandle::TopRight,
+            Point {
+                x: bounds.x + bounds.width,
+                y: bounds.y,
+            },
+        ),
+        (
+            ResizeHandle::BottomLeft,
+            Point {
+                x: bounds.x,
+                y: bounds.y + bounds.height,
+            },
+        ),
+        (
+            ResizeHandle::BottomRight,
+            Point {
+                x: bounds.x + bounds.width,
+                y: bounds.y + bounds.height,
+            },
+        ),
+    ]
+    .into_iter()
+    .find_map(|(handle, position)| {
+        (distance_to_segment(point, position, position) <= tolerance).then_some(handle)
+    })
+}
+
+fn opposite_corner(bounds: Bounds, handle: ResizeHandle) -> Point {
+    match handle {
+        ResizeHandle::TopLeft => Point {
+            x: bounds.x + bounds.width,
+            y: bounds.y + bounds.height,
+        },
+        ResizeHandle::TopRight => Point {
+            x: bounds.x,
+            y: bounds.y + bounds.height,
+        },
+        ResizeHandle::BottomLeft => Point {
+            x: bounds.x + bounds.width,
+            y: bounds.y,
+        },
+        ResizeHandle::BottomRight => Point {
+            x: bounds.x,
+            y: bounds.y,
+        },
+    }
+}
+
+fn resized_annotation(annotation: &Annotation, anchor: Point, dragged: Point) -> Annotation {
+    let original_bounds = annotation_bounds(annotation);
+    let resized_bounds = Bounds::from_points(anchor, dragged);
+    let map = |point: Point| {
+        let relative_x = (point.x - original_bounds.x) / original_bounds.width.max(1.0);
+        let relative_y = (point.y - original_bounds.y) / original_bounds.height.max(1.0);
+        Point {
+            x: resized_bounds.x + relative_x * resized_bounds.width,
+            y: resized_bounds.y + relative_y * resized_bounds.height,
+        }
+    };
+    let kind = match &annotation.kind {
+        AnnotationKind::Pen(points) => {
+            AnnotationKind::Pen(points.iter().copied().map(map).collect())
+        }
+        AnnotationKind::Arrow { start, end } => AnnotationKind::Arrow {
+            start: map(*start),
+            end: map(*end),
+        },
+        AnnotationKind::Line { start, end } => AnnotationKind::Line {
+            start: map(*start),
+            end: map(*end),
+        },
+        AnnotationKind::Rectangle(_) => AnnotationKind::Rectangle(resized_bounds),
+        AnnotationKind::Ellipse(_) => AnnotationKind::Ellipse(resized_bounds),
+        AnnotationKind::Text {
+            position,
+            value,
+            size,
+        } => {
+            let scale_x = resized_bounds.width / original_bounds.width.max(1.0);
+            let scale_y = resized_bounds.height / original_bounds.height.max(1.0);
+            AnnotationKind::Text {
+                position: map(*position),
+                value: value.clone(),
+                size: (size * (scale_x + scale_y) / 2.0).max(4.0),
+            }
+        }
+        AnnotationKind::Image { image, .. } => AnnotationKind::Image {
+            bounds: resized_bounds,
+            image: image.clone(),
+        },
+        AnnotationKind::Pixelate { mosaic, .. } => AnnotationKind::Pixelate {
+            bounds: resized_bounds,
+            mosaic: mosaic.clone(),
+        },
+    };
+    Annotation {
+        kind,
+        color: annotation.color,
+    }
+}
+
+fn translated_annotation(annotation: &Annotation, delta: Point) -> Annotation {
+    let translate = |point: Point| Point {
+        x: point.x + delta.x,
+        y: point.y + delta.y,
+    };
+    let move_bounds = |bounds: Bounds| Bounds {
+        x: bounds.x + delta.x,
+        y: bounds.y + delta.y,
+        ..bounds
+    };
+    let kind = match &annotation.kind {
+        AnnotationKind::Pen(points) => {
+            AnnotationKind::Pen(points.iter().copied().map(translate).collect())
+        }
+        AnnotationKind::Arrow { start, end } => AnnotationKind::Arrow {
+            start: translate(*start),
+            end: translate(*end),
+        },
+        AnnotationKind::Line { start, end } => AnnotationKind::Line {
+            start: translate(*start),
+            end: translate(*end),
+        },
+        AnnotationKind::Rectangle(bounds) => AnnotationKind::Rectangle(move_bounds(*bounds)),
+        AnnotationKind::Ellipse(bounds) => AnnotationKind::Ellipse(move_bounds(*bounds)),
+        AnnotationKind::Text {
+            position,
+            value,
+            size,
+        } => AnnotationKind::Text {
+            position: translate(*position),
+            value: value.clone(),
+            size: *size,
+        },
+        AnnotationKind::Image { bounds, image } => AnnotationKind::Image {
+            bounds: move_bounds(*bounds),
+            image: image.clone(),
+        },
+        AnnotationKind::Pixelate { bounds, mosaic } => AnnotationKind::Pixelate {
+            bounds: move_bounds(*bounds),
+            mosaic: mosaic.clone(),
+        },
+    };
+    Annotation {
+        kind,
+        color: annotation.color,
+    }
 }
 
 fn create_mosaic(image: &Pixbuf, bounds: Bounds) -> Option<Pixbuf> {
@@ -409,8 +1024,11 @@ fn draw_canvas(state: &CanvasState, context: &gtk::cairo::Context, width: i32, h
     context.set_source_pixbuf(image, 0.0, 0.0);
     let _ = context.paint();
 
-    for annotation in &state.annotations {
+    for (index, annotation) in state.annotations.iter().enumerate() {
         draw_annotation(context, annotation, transform.scale);
+        if state.selected == Some(index) {
+            draw_selection(context, annotation, transform.scale);
+        }
     }
     if let Some(active) = state.active.as_ref() {
         draw_active(context, active, transform.scale);
@@ -437,7 +1055,22 @@ fn draw_annotation(context: &gtk::cairo::Context, annotation: &Annotation, scale
             let _ = context.stroke();
         }
         AnnotationKind::Ellipse(bounds) => draw_ellipse(context, *bounds),
-        AnnotationKind::Text { position, value } => draw_text(context, *position, value, scale),
+        AnnotationKind::Text {
+            position,
+            value,
+            size,
+        } => draw_text(context, *position, value, *size, scale),
+        AnnotationKind::Image { bounds, image } => {
+            let _ = context.save();
+            context.translate(bounds.x, bounds.y);
+            context.scale(
+                bounds.width / image.width() as f64,
+                bounds.height / image.height() as f64,
+            );
+            context.set_source_pixbuf(image, 0.0, 0.0);
+            let _ = context.paint();
+            let _ = context.restore();
+        }
         AnnotationKind::Pixelate { bounds, mosaic } => {
             draw_mosaic(context, *bounds, mosaic);
         }
@@ -445,7 +1078,7 @@ fn draw_annotation(context: &gtk::cairo::Context, annotation: &Annotation, scale
 }
 
 fn draw_active(context: &gtk::cairo::Context, active: &ActiveAnnotation, scale: f64) {
-    Color::DEFAULT.apply(context);
+    active.color.apply(context);
     context.set_line_width(3.0 / scale);
     context.set_line_cap(gtk::cairo::LineCap::Round);
     context.set_line_join(gtk::cairo::LineJoin::Round);
@@ -465,7 +1098,83 @@ fn draw_active(context: &gtk::cairo::Context, active: &ActiveAnnotation, scale: 
             context.set_dash(&[], 0.0);
         }
         Tool::Ellipse => draw_ellipse(context, Bounds::from_points(active.start, active.end)),
-        Tool::Text => {}
+        Tool::Text | Tool::Select | Tool::Number => {}
+    }
+}
+
+fn annotation_bounds(annotation: &Annotation) -> Bounds {
+    match &annotation.kind {
+        AnnotationKind::Pen(points) => {
+            let Some(first) = points.first() else {
+                return Bounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                };
+            };
+            let (min_x, max_x, min_y, max_y) = points.iter().fold(
+                (first.x, first.x, first.y, first.y),
+                |(min_x, max_x, min_y, max_y), point| {
+                    (
+                        min_x.min(point.x),
+                        max_x.max(point.x),
+                        min_y.min(point.y),
+                        max_y.max(point.y),
+                    )
+                },
+            );
+            Bounds {
+                x: min_x,
+                y: min_y,
+                width: max_x - min_x,
+                height: max_y - min_y,
+            }
+        }
+        AnnotationKind::Arrow { start, end } | AnnotationKind::Line { start, end } => {
+            Bounds::from_points(*start, *end)
+        }
+        AnnotationKind::Rectangle(bounds)
+        | AnnotationKind::Ellipse(bounds)
+        | AnnotationKind::Image { bounds, .. }
+        | AnnotationKind::Pixelate { bounds, .. } => *bounds,
+        AnnotationKind::Text {
+            position,
+            value,
+            size,
+        } => Bounds {
+            x: position.x,
+            y: position.y - size,
+            width: (value.lines().map(str::len).max().unwrap_or(1) as f64 * size * 0.65).max(12.0),
+            height: value.lines().count().max(1) as f64 * size * 1.25,
+        },
+    }
+}
+
+fn draw_selection(context: &gtk::cairo::Context, annotation: &Annotation, scale: f64) {
+    let bounds = expanded(annotation_bounds(annotation), 4.0 / scale);
+    context.set_source_rgba(0.20, 0.55, 0.95, 0.95);
+    context.set_line_width(1.5 / scale);
+    context.set_dash(&[5.0 / scale, 4.0 / scale], 0.0);
+    context.rectangle(bounds.x, bounds.y, bounds.width, bounds.height);
+    let _ = context.stroke();
+    context.set_dash(&[], 0.0);
+
+    let handle_size = 6.0 / scale;
+    context.set_source_rgb(1.0, 1.0, 1.0);
+    for (x, y) in [
+        (bounds.x, bounds.y),
+        (bounds.x + bounds.width, bounds.y),
+        (bounds.x, bounds.y + bounds.height),
+        (bounds.x + bounds.width, bounds.y + bounds.height),
+    ] {
+        context.rectangle(
+            x - handle_size / 2.0,
+            y - handle_size / 2.0,
+            handle_size,
+            handle_size,
+        );
+        let _ = context.fill();
     }
 }
 
@@ -521,15 +1230,15 @@ fn draw_ellipse(context: &gtk::cairo::Context, bounds: Bounds) {
     let _ = context.stroke();
 }
 
-fn draw_text(context: &gtk::cairo::Context, position: Point, value: &str, scale: f64) {
+fn draw_text(context: &gtk::cairo::Context, position: Point, value: &str, size: f64, scale: f64) {
     context.select_font_face(
         "Sans",
         gtk::cairo::FontSlant::Normal,
         gtk::cairo::FontWeight::Bold,
     );
-    context.set_font_size(24.0 / scale);
+    context.set_font_size(size / scale);
     for (index, line) in value.lines().enumerate() {
-        context.move_to(position.x, position.y + index as f64 * 30.0 / scale);
+        context.move_to(position.x, position.y + index as f64 * size * 1.25 / scale);
         let _ = context.show_text(line);
     }
 }
@@ -608,5 +1317,293 @@ mod tests {
         .unwrap();
 
         assert_eq!((mosaic.width(), mosaic.height()), (3, 2));
+    }
+
+    #[test]
+    fn hit_testing_selects_the_topmost_object() {
+        let annotation = |x| Annotation {
+            kind: AnnotationKind::Rectangle(Bounds {
+                x,
+                y: 10.0,
+                width: 40.0,
+                height: 30.0,
+            }),
+            color: Color::DEFAULT,
+        };
+
+        assert_eq!(
+            hit_test(
+                &[annotation(10.0), annotation(20.0)],
+                Point { x: 25.0, y: 20.0 },
+                3.0
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            hit_test(&[annotation(10.0)], Point { x: 100.0, y: 80.0 }, 3.0),
+            None
+        );
+    }
+
+    #[test]
+    fn moving_annotation_translates_rectangle_without_changing_its_size() {
+        let annotation = Annotation {
+            kind: AnnotationKind::Rectangle(Bounds {
+                x: 10.0,
+                y: 20.0,
+                width: 40.0,
+                height: 30.0,
+            }),
+            color: Color::DEFAULT,
+        };
+
+        let moved = translated_annotation(&annotation, Point { x: 5.0, y: -3.0 });
+        let AnnotationKind::Rectangle(bounds) = moved.kind else {
+            panic!("rectangle kind should be preserved");
+        };
+
+        assert_eq!(
+            bounds,
+            Bounds {
+                x: 15.0,
+                y: 17.0,
+                width: 40.0,
+                height: 30.0
+            }
+        );
+    }
+
+    #[test]
+    fn resize_handle_drag_resizes_rectangle_around_opposite_corner() {
+        let annotation = Annotation {
+            kind: AnnotationKind::Rectangle(Bounds {
+                x: 10.0,
+                y: 20.0,
+                width: 40.0,
+                height: 30.0,
+            }),
+            color: Color::DEFAULT,
+        };
+        let handle_point = Point { x: 6.0, y: 16.0 };
+        let handle = resize_handle(&annotation, handle_point, 4.0).unwrap();
+        assert!(matches!(handle, ResizeHandle::TopLeft));
+
+        let resized = resized_annotation(
+            &annotation,
+            opposite_corner(annotation_bounds(&annotation), handle),
+            Point { x: 0.0, y: 0.0 },
+        );
+        let AnnotationKind::Rectangle(bounds) = resized.kind else {
+            panic!("rectangle kind should be preserved");
+        };
+
+        assert_eq!(
+            bounds,
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0
+            }
+        );
+        assert_eq!(
+            (bounds.x + bounds.width, bounds.y + bounds.height),
+            (50.0, 50.0)
+        );
+    }
+
+    #[test]
+    fn resizing_text_changes_its_font_size() {
+        let annotation = Annotation {
+            kind: AnnotationKind::Text {
+                position: Point { x: 20.0, y: 30.0 },
+                value: "Label".into(),
+                size: 20.0,
+            },
+            color: Color::DEFAULT,
+        };
+        let original_bounds = annotation_bounds(&annotation);
+        let resized = resized_annotation(
+            &annotation,
+            Point {
+                x: original_bounds.x,
+                y: original_bounds.y,
+            },
+            Point {
+                x: original_bounds.x + original_bounds.width * 2.0,
+                y: original_bounds.y + original_bounds.height * 2.0,
+            },
+        );
+
+        let AnnotationKind::Text { size, .. } = resized.kind else {
+            panic!("text kind should be preserved");
+        };
+        assert_eq!(size, 40.0);
+    }
+
+    #[test]
+    fn cursor_mapping_tracks_tool_object_and_resize_handle() {
+        assert_eq!(tool_cursor(Tool::Text), "text");
+        assert_eq!(tool_cursor(Tool::Pen), "crosshair");
+
+        let image = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 100, 100).unwrap();
+        let annotation = Annotation {
+            kind: AnnotationKind::Rectangle(Bounds {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 30.0,
+            }),
+            color: Color::DEFAULT,
+        };
+        let transform = ImageTransform::fit(100, 100, 300, 300).unwrap();
+        let mut state = CanvasState {
+            image: Some(image),
+            annotations: vec![annotation],
+            selected: Some(0),
+            tool: Some(Tool::Select),
+            ..CanvasState::default()
+        };
+
+        assert_eq!(
+            cursor_for_position(
+                &state,
+                300,
+                300,
+                transform.image_to_widget(Point { x: 20.0, y: 20.0 })
+            ),
+            "move"
+        );
+        assert_eq!(
+            cursor_for_position(
+                &state,
+                300,
+                300,
+                transform.image_to_widget(Point { x: 6.0, y: 6.0 })
+            ),
+            "nwse-resize"
+        );
+        state.selected = None;
+        assert_eq!(
+            cursor_for_position(
+                &state,
+                300,
+                300,
+                transform.image_to_widget(Point { x: 20.0, y: 20.0 })
+            ),
+            "grab"
+        );
+    }
+
+    #[test]
+    fn selected_bounds_retain_selection_away_from_rendered_pixels() {
+        let line = Annotation {
+            kind: AnnotationKind::Line {
+                start: Point { x: 0.0, y: 0.0 },
+                end: Point { x: 100.0, y: 100.0 },
+            },
+            color: Color::DEFAULT,
+        };
+        let point_inside_bounds_but_off_line = Point { x: 10.0, y: 90.0 };
+
+        assert_eq!(
+            hit_test(
+                std::slice::from_ref(&line),
+                point_inside_bounds_but_off_line,
+                3.0
+            ),
+            None
+        );
+        assert_eq!(
+            selected_or_hit_test(
+                std::slice::from_ref(&line),
+                Some(0),
+                point_inside_bounds_but_off_line,
+                3.0
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            selected_or_hit_test(&[line], None, point_inside_bounds_but_off_line, 3.0),
+            None
+        );
+    }
+
+    #[test]
+    fn delete_removes_only_the_selected_annotation() {
+        let make_annotation = |x| Annotation {
+            kind: AnnotationKind::Rectangle(Bounds {
+                x,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            }),
+            color: Color::DEFAULT,
+        };
+        let mut state = CanvasState {
+            annotations: vec![make_annotation(0.0), make_annotation(30.0)],
+            selected: Some(0),
+            ..CanvasState::default()
+        };
+
+        assert!(remove_selected(&mut state));
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(annotation_bounds(&state.annotations[0]).x, 30.0);
+        assert_eq!(state.selected, None);
+        assert!(!remove_selected(&mut state));
+        assert_eq!(state.annotations.len(), 1);
+    }
+
+    #[test]
+    fn numbering_starts_at_one_and_increments_on_each_placement() {
+        let mut state = CanvasState {
+            next_number: 1,
+            ..CanvasState::default()
+        };
+        append_number(&mut state, Point { x: 4.0, y: 8.0 });
+        append_number(&mut state, Point { x: 20.0, y: 30.0 });
+
+        let values = state
+            .annotations
+            .iter()
+            .map(|annotation| match &annotation.kind {
+                AnnotationKind::Text { value, .. } => value.as_str(),
+                _ => panic!("number tool should create text annotations"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn recoloring_updates_only_the_selected_annotation() {
+        let mut state = CanvasState {
+            selected: Some(0),
+            ..CanvasState::default()
+        };
+        state.annotations = vec![
+            Annotation {
+                kind: AnnotationKind::Text {
+                    position: Point { x: 0.0, y: 0.0 },
+                    value: "selected".into(),
+                    size: 24.0,
+                },
+                color: Color::DEFAULT,
+            },
+            Annotation {
+                kind: AnnotationKind::Text {
+                    position: Point { x: 0.0, y: 0.0 },
+                    value: "other".into(),
+                    size: 24.0,
+                },
+                color: Color::DEFAULT,
+            },
+        ];
+        let new_color = Color(0.1, 0.2, 0.3, 1.0);
+
+        recolor_selected(&mut state, new_color);
+
+        assert_eq!(state.annotations[0].color, new_color);
+        assert_eq!(state.annotations[1].color, Color::DEFAULT);
+        assert_eq!(state.color, new_color);
     }
 }
