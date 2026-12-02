@@ -1,42 +1,64 @@
+mod canvas;
 mod recent;
 
 use adw::prelude::*;
+use canvas::{AnnotationCanvas, Point, Tool};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 const APP_ID: &str = "org.example.WebClip";
 
+#[derive(Clone)]
+struct AppSession {
+    window: adw::ApplicationWindow,
+    stack: gtk::Stack,
+    status: gtk::Label,
+    canvas: AnnotationCanvas,
+}
+
 fn main() {
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
         .build();
-    app.connect_activate(|app| {
-        if app.active_window().is_none() {
-            build_ui(app);
-        } else if let Some(window) = app.active_window() {
-            window.present();
+    let session = Rc::new(RefCell::new(None));
+    app.connect_activate({
+        let session = session.clone();
+        move |app| {
+            let session = get_or_create_session(app, &session);
+            session.window.present();
         }
     });
-    app.connect_open(|app, files, _| {
-        let window = app
-            .active_window()
-            .and_then(|window| window.downcast::<adw::ApplicationWindow>().ok())
-            .unwrap_or_else(|| build_ui(app));
-
-        if let Some(file) = files.first() {
-            match file.path() {
-                Some(path) => open_image(&window, path),
-                None => set_error(&window, "The selected image is not a local file."),
+    app.connect_open({
+        let session = session.clone();
+        move |app, files, _| {
+            let session = get_or_create_session(app, &session);
+            if let Some(file) = files.first() {
+                match file.path() {
+                    Some(path) => open_image(&session, path),
+                    None => set_error(&session, "The selected image is not a local file."),
+                }
             }
+            session.window.present();
         }
-        window.present();
     });
     app.run();
 }
 
-fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
+fn get_or_create_session(
+    app: &adw::Application,
+    current: &Rc<RefCell<Option<AppSession>>>,
+) -> AppSession {
+    if let Some(session) = current.borrow().clone() {
+        return session;
+    }
+    let session = build_ui(app);
+    *current.borrow_mut() = Some(session.clone());
+    session
+}
+
+fn build_ui(app: &adw::Application) -> AppSession {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("WebClip")
@@ -96,10 +118,7 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
     status.add_css_class("error");
     status.set_wrap(true);
 
-    let picture = gtk::Picture::new();
-    picture.set_can_shrink(true);
-    picture.set_keep_aspect_ratio(true);
-    picture.set_alternative_text(Some("Image selected for annotation"));
+    let canvas = AnnotationCanvas::new();
 
     start_page.append(&image_icon);
     start_page.append(&title);
@@ -155,11 +174,11 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
 
             let image_path = path.clone();
             let window = window.clone();
-            let picture = picture.clone();
+            let canvas = canvas.clone();
             let stack = stack.clone();
             let status = status.clone();
             recent_button.connect_clicked(move |_| {
-                open_image_widgets(&window, &picture, &stack, &status, image_path.clone());
+                open_image_widgets(&window, &canvas, &stack, &status, image_path.clone());
             });
             load_thumbnail(&thumbnail, path.clone());
             recent_grid.insert(&recent_button, -1);
@@ -178,9 +197,48 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
     let image_view = gtk::ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
-        .child(&picture)
+        .child(canvas.widget())
         .build();
-    stack.add_named(&image_view, Some("image"));
+
+    let editor_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let tool_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    tool_row.add_css_class("toolbar");
+    tool_row.set_halign(gtk::Align::Center);
+    tool_row.set_margin_top(6);
+    tool_row.set_margin_bottom(6);
+
+    let tools = [
+        (Tool::Pen, "draw-freehand-symbolic", "Pen"),
+        (Tool::Arrow, "draw-arrow-symbolic", "Arrow"),
+        (Tool::Line, "draw-line-symbolic", "Line"),
+        (Tool::Rectangle, "draw-rectangle-symbolic", "Rectangle"),
+        (Tool::Ellipse, "draw-ellipse-symbolic", "Ellipse"),
+        (Tool::Text, "insert-text-symbolic", "Text"),
+        (Tool::Pixelate, "view-grid-symbolic", "Pixelate"),
+    ];
+    let mut group: Option<gtk::ToggleButton> = None;
+    for (tool, icon, label) in tools {
+        let button = gtk::ToggleButton::builder()
+            .icon_name(icon)
+            .tooltip_text(label)
+            .build();
+        if let Some(group) = group.as_ref() {
+            button.set_group(Some(group));
+        } else {
+            button.set_active(true);
+            group = Some(button.clone());
+        }
+        let canvas_for_tool = canvas.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                canvas_for_tool.set_tool(tool);
+            }
+        });
+        tool_row.append(&button);
+    }
+    editor_page.append(&tool_row);
+    editor_page.append(&image_view);
+    stack.add_named(&editor_page, Some("image"));
 
     toolbar.set_content(Some(&stack));
     window.set_content(Some(&toolbar));
@@ -205,25 +263,20 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
 
     let paste_image = {
         let window = window.clone();
-        let picture = picture.clone();
+        let canvas = canvas.clone();
         let stack = stack.clone();
         let status = status.clone();
         let clipboard_texture = clipboard_texture.clone();
 
         move || match clipboard_texture.borrow().clone() {
-            Some(texture) => {
-                picture.set_paintable(Some(&texture));
-                stack.set_visible_child_name("image");
-                window.set_title(Some("Clipboard Content"));
-                status.set_text("");
-            }
+            Some(texture) => open_clipboard_texture(&window, &canvas, &stack, &status, texture),
             None => status.set_text("No image is available on the clipboard."),
         }
     };
 
     let open_image_dialog = {
         let window = window.clone();
-        let picture = picture.clone();
+        let canvas = canvas.clone();
         let stack = stack.clone();
         let status = status.clone();
 
@@ -242,14 +295,14 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
             filter.add_mime_type("image/webp");
             dialog.add_filter(&filter);
 
-            let picture = picture.clone();
+            let canvas = canvas.clone();
             let stack = stack.clone();
             let status = status.clone();
             let window = window.clone();
             dialog.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     match dialog.file().and_then(|file| file.path()) {
-                        Some(path) => open_image_widgets(&window, &picture, &stack, &status, path),
+                        Some(path) => open_image_widgets(&window, &canvas, &stack, &status, path),
                         None => status.set_text("The selected file could not be accessed."),
                     }
                 }
@@ -278,6 +331,12 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
         }
     });
 
+    canvas.connect_text_request({
+        let window = window.clone();
+        let canvas = canvas.clone();
+        move |position| show_text_dialog(&window, &canvas, position)
+    });
+
     let key_controller = gtk::EventControllerKey::new();
     key_controller.connect_key_pressed({
         let paste_image = paste_image.clone();
@@ -293,49 +352,34 @@ fn build_ui(app: &adw::Application) -> adw::ApplicationWindow {
     window.add_controller(key_controller);
 
     window.present();
-    window
+    AppSession {
+        window,
+        stack,
+        status,
+        canvas,
+    }
 }
 
-fn open_image(window: &adw::ApplicationWindow, path: PathBuf) {
-    let picture = window
-        .child()
-        .and_downcast::<adw::ToolbarView>()
-        .and_then(|toolbar| toolbar.content())
-        .and_downcast::<gtk::Stack>();
-    let Some(stack) = picture else {
-        return;
-    };
-    let Some(image_view) = stack.child_by_name("image") else {
-        return;
-    };
-    let Some(image_view) = image_view.downcast_ref::<gtk::ScrolledWindow>() else {
-        return;
-    };
-    let Some(picture) = image_view.child().and_downcast::<gtk::Picture>() else {
-        return;
-    };
-    let status = stack
-        .child_by_name("start")
-        .and_then(|start| start.downcast::<gtk::ScrolledWindow>().ok())
-        .and_then(|scroll| scroll.child())
-        .and_then(|child| child.downcast::<gtk::Box>().ok())
-        .and_then(|start| start.last_child())
-        .and_then(|child| child.downcast::<gtk::Label>().ok());
-    if let Some(status) = status {
-        open_image_widgets(window, &picture, &stack, &status, path);
-    }
+fn open_image(session: &AppSession, path: PathBuf) {
+    open_image_widgets(
+        &session.window,
+        &session.canvas,
+        &session.stack,
+        &session.status,
+        path,
+    );
 }
 
 fn open_image_widgets(
     window: &adw::ApplicationWindow,
-    picture: &gtk::Picture,
+    canvas: &AnnotationCanvas,
     stack: &gtk::Stack,
     status: &gtk::Label,
     path: PathBuf,
 ) {
     status.set_text("Opening image…");
     let window = window.clone();
-    let picture = picture.clone();
+    let canvas = canvas.clone();
     let stack = stack.clone();
     let status = status.clone();
     gtk::glib::MainContext::default().spawn_local(async move {
@@ -348,8 +392,7 @@ fn open_image_widgets(
 
         match result {
             Ok(pixbuf) => {
-                let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
-                picture.set_paintable(Some(&texture));
+                canvas.set_image(pixbuf);
                 stack.set_visible_child_name("image");
                 let title = path
                     .file_name()
@@ -361,6 +404,66 @@ fn open_image_widgets(
             Err(error) => status.set_text(&format!("Could not open image: {error}")),
         }
     });
+}
+
+fn open_clipboard_texture(
+    window: &adw::ApplicationWindow,
+    canvas: &AnnotationCanvas,
+    stack: &gtk::Stack,
+    status: &gtk::Label,
+    texture: gtk::gdk::Texture,
+) {
+    status.set_text("Opening clipboard image…");
+    let png = texture.save_to_png_bytes();
+    let stream = gtk::gio::MemoryInputStream::from_bytes(&png);
+    let window = window.clone();
+    let canvas = canvas.clone();
+    let stack = stack.clone();
+    let status = status.clone();
+    gtk::glib::MainContext::default().spawn_local(async move {
+        match gdk_pixbuf::Pixbuf::from_stream_future(&stream).await {
+            Ok(pixbuf) => {
+                canvas.set_image(pixbuf);
+                stack.set_visible_child_name("image");
+                window.set_title(Some("Clipboard Content"));
+                status.set_text("");
+            }
+            Err(error) => status.set_text(&format!("Could not open clipboard image: {error}")),
+        }
+    });
+}
+
+fn show_text_dialog(window: &adw::ApplicationWindow, canvas: &AnnotationCanvas, position: Point) {
+    let dialog = gtk::Dialog::builder()
+        .title("Add Text")
+        .transient_for(window)
+        .modal(true)
+        .default_width(360)
+        .default_height(200)
+        .build();
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Add", gtk::ResponseType::Accept);
+
+    let text_view = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .vexpand(true)
+        .build();
+    text_view.set_top_margin(12);
+    text_view.set_bottom_margin(12);
+    text_view.set_left_margin(12);
+    text_view.set_right_margin(12);
+    dialog.content_area().append(&text_view);
+
+    let canvas = canvas.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            let buffer = text_view.buffer();
+            let (start, end) = buffer.bounds();
+            canvas.add_text(position, buffer.text(&start, &end, true).to_string());
+        }
+        dialog.close();
+    });
+    dialog.present();
 }
 
 fn load_thumbnail(picture: &gtk::Picture, path: PathBuf) {
@@ -395,19 +498,7 @@ fn refresh_clipboard(
     });
 }
 
-fn set_error(window: &adw::ApplicationWindow, message: &str) {
-    window.set_title(Some("WebClip"));
-    if let Some(toolbar) = window.child().and_downcast::<adw::ToolbarView>() {
-        if let Some(stack) = toolbar.content().and_downcast::<gtk::Stack>() {
-            if let Some(start) = stack.child_by_name("start") {
-                if let Some(scroll) = start.downcast_ref::<gtk::ScrolledWindow>() {
-                    if let Some(content) = scroll.child().and_downcast::<gtk::Box>() {
-                        if let Some(status) = content.last_child().and_downcast::<gtk::Label>() {
-                            status.set_text(message);
-                        }
-                    }
-                }
-            }
-        }
-    }
+fn set_error(session: &AppSession, message: &str) {
+    session.window.set_title(Some("WebClip"));
+    session.status.set_text(message);
 }
