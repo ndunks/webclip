@@ -1,4 +1,5 @@
 mod canvas;
+mod clipboard;
 mod export;
 mod recent;
 
@@ -395,18 +396,41 @@ fn build_ui(app: &adw::Application) -> AppSession {
     });
 
     let clipboard_texture = Rc::new(RefCell::new(None));
+    let clipboard_generation = Rc::new(Cell::new(0u64));
     if let Some(display) = gtk::gdk::Display::default() {
         let clipboard = display.clipboard();
-        refresh_clipboard(&clipboard, &paste_button, &clipboard_texture);
+        refresh_clipboard(
+            &clipboard,
+            &paste_button,
+            &clipboard_texture,
+            &clipboard_generation,
+        );
 
         let paste_button_for_change = paste_button.clone();
         let clipboard_texture_for_change = clipboard_texture.clone();
+        let clipboard_generation_for_change = clipboard_generation.clone();
         clipboard.connect_changed(move |clipboard| {
             refresh_clipboard(
                 clipboard,
                 &paste_button_for_change,
                 &clipboard_texture_for_change,
+                &clipboard_generation_for_change,
             );
+        });
+
+        let clipboard_for_active = clipboard.clone();
+        let paste_button_for_active = paste_button.clone();
+        let clipboard_texture_for_active = clipboard_texture.clone();
+        let clipboard_generation_for_active = clipboard_generation.clone();
+        window.connect_is_active_notify(move |win| {
+            if win.is_active() {
+                refresh_clipboard(
+                    &clipboard_for_active,
+                    &paste_button_for_active,
+                    &clipboard_texture_for_active,
+                    &clipboard_generation_for_active,
+                );
+            }
         });
     } else {
         paste_button.set_sensitive(false);
@@ -417,14 +441,45 @@ fn build_ui(app: &adw::Application) -> AppSession {
         let canvas = canvas.clone();
         let stack = stack.clone();
         let status = status.clone();
+        let paste_button = paste_button.clone();
         let clipboard_texture = clipboard_texture.clone();
         let source_path = source_path.clone();
 
-        move || match clipboard_texture.borrow().clone() {
-            Some(texture) => {
-                open_clipboard_texture(&window, &canvas, &stack, &status, &source_path, texture)
+        move || {
+            if let Some(texture) = clipboard_texture.borrow().clone() {
+                open_clipboard_texture(&window, &canvas, &stack, &status, &source_path, texture);
+                return;
             }
-            None => status.set_text("No image is available on the clipboard."),
+            let Some(display) = gtk::gdk::Display::default() else {
+                status.set_text("No image is available on the clipboard.");
+                return;
+            };
+            let clipboard = display.clipboard();
+            let window = window.clone();
+            let canvas = canvas.clone();
+            let stack = stack.clone();
+            let status = status.clone();
+            let paste_button = paste_button.clone();
+            let clipboard_texture = clipboard_texture.clone();
+            let source_path = source_path.clone();
+            status.set_text("Checking clipboard…");
+            gtk::glib::MainContext::default().spawn_local(async move {
+                match clipboard::read_clipboard_texture(&clipboard).await {
+                    Some(texture) => {
+                        paste_button.set_sensitive(true);
+                        *clipboard_texture.borrow_mut() = Some(texture.clone());
+                        open_clipboard_texture(
+                            &window,
+                            &canvas,
+                            &stack,
+                            &status,
+                            &source_path,
+                            texture,
+                        );
+                    }
+                    None => status.set_text("No image is available on the clipboard."),
+                }
+            });
         }
     };
 
@@ -1025,12 +1080,19 @@ fn refresh_clipboard(
     clipboard: &gtk::gdk::Clipboard,
     button: &gtk::Button,
     texture_state: &Rc<RefCell<Option<gtk::gdk::Texture>>>,
+    generation: &Rc<Cell<u64>>,
 ) {
+    let next_gen = generation.get().wrapping_add(1);
+    generation.set(next_gen);
     let clipboard = clipboard.clone();
     let button = button.clone();
     let texture_state = texture_state.clone();
+    let generation = generation.clone();
     gtk::glib::MainContext::default().spawn_local(async move {
-        let texture = clipboard.read_texture_future().await.ok().flatten();
+        let texture = clipboard::read_clipboard_texture(&clipboard).await;
+        if generation.get() != next_gen {
+            return;
+        }
         button.set_sensitive(texture.is_some());
         *texture_state.borrow_mut() = texture;
     });
